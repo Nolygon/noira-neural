@@ -1,0 +1,177 @@
+# noira-neural: runs language models. A program says `use neural` and writes `neural.` in front of these names.
+#
+#   let model = try neural.open_model("model.gguf")
+#   let talk = neural.new_talk(model, 2048)
+#   neural.ask(model, talk, "What is the capital of Vietnam?")
+#   while neural.next_piece(model, talk)
+#     write(talk.piece)
+use mapped
+use gguf
+use formats
+use cpu
+use tokens
+use layers
+use pick
+
+const version = "0.0.1"
+
+# How the text for a model is cut into words.
+enum Cut qwen2 smollm
+
+# The tables are places in `Model.tables`. What `bias` has is added after a multiplication, and it is empty when the model has none.
+record Layer look_norm:[number] query=0 key=0 value=0 look_out=0 query_bias:[number] key_bias:[number] value_bias:[number] think_norm:[number] gate=0 up=0 down=0
+
+# `base` and `size` are the address and the size of the file, where the weights stay.
+#
+# `names` are the tokens as the file writes them, where every byte is a letter that can be seen. `signs` are these letters, and
+# `byte_of` turns their numbers back into bytes. `kinds` says what a token is: 3 and 4 are for signs such as the end of an answer.
+#
+# `width` is how many numbers stand for a word, and `each` how many of them a head looks at. Several heads can share the same keys, so there
+# are `shared` of those. With `halves`, the turning in `layers.na` pairs the first half of a head with the second.
+record Model name="" chats=false base=0 size=0
+  names:[text] kinds:[int] ids:{text: int} ranks:{text: int} signs:[text] byte_of:{int: int} letters:[int] digits:[int] cut=Cut.qwen2 end=-1 first=-1
+  kind="" words=0 width=0 heads=0 shared=0 each=0 inner=0 longest=0 epsilon=0.0 slowness:[number] halves=false
+  tables:[Table] table=0 out=0 out_norm:[number] layers:[Layer]
+
+record Kept numbers:[number]
+
+# One conversation. `keys` and `values` keep what every word so far said to each layer, so that a new word only needs its own work. They have
+# room for `room` words, and `used` are taken. `scores` says how well each token fits next.
+#
+# `heat` 0 always takes the best token, and more makes the choice wilder. Only the `few` best count, and of those only as many as it takes to
+# reach the share `enough` together. The same `seed` gives the same choices again.
+#
+# `next_piece` puts what the model says into `piece`. An answer has at most `most` tokens, and `said` counts them. `waiting` is a token that was
+# picked, but that the layers haven't seen, and `held` has the first bytes of a character that isn't whole yet.
+record Talk room=0 used=0 keys:[Kept] values:[Kept] scores:[number] cpu:Cpu
+  word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] shares:[number] gated:[number] upped:[number] cos:[number] sin:[number]
+  heat=0.0 few=40 enough=0.95 seed=1
+  piece="" said=0 most=1000000000 waiting=-1 held=""
+
+# A token, and how well it fits.
+record Choice score=0.0 token=0
+
+fn open_model(path: text) -> Model or mistake
+  let g = try open_gguf(path)
+  let m = Model(name=get(g.texts, "general.name", ""), base=g.base, size=g.size)
+  # Models that chat with `<|im_start|>` have that in their template.
+  m.chats = contains(get(g.texts, "tokenizer.chat_template", ""), "<|im_start|>")
+  read_parts(g, m) else problem
+    unmap_file(g.base, g.size)
+    fail f"can't use `{path}`: {problem.message}"
+  return m
+
+fn read_parts(g: Gguf, m: Model) or mistake
+  try read_tokens(g, m)
+  try read_layers(g, m)
+  if length(m.names) < m.words
+    fail "it has fewer tokens than weights for them."
+
+# Gives the file back. The model has no weights after this, so using it stops the program.
+fn close_model(m: Model)
+  if m.base != 0
+    clear(m.tables)
+    unmap_file(m.base, m.size)
+    m.base = 0
+
+# Room for `room` tokens, questions and answers together. 0 is as many as the model can take.
+fn new_talk(m: Model, room: int) -> Talk
+  if room < 1 or room > m.longest
+    room = m.longest
+  return new_talk_of(m, room)
+
+# Hands over text as it is, for the model to go on with.
+fn tell(m: Model, t: Talk, what: text) or mistake
+  let all = encode(m, what)
+  if t.used == 0 and m.first >= 0
+    insert(all, 0, m.first)
+  try tell_tokens(m, t, all)
+
+# The same for tokens, such as those from `tokens_of`.
+fn tell_tokens(m: Model, t: Talk, all: [int]) or mistake
+  if length(all) == 0
+    fail "there is no text to go on with."
+  if t.used + length(all) > t.room
+    fail f"the conversation has room for {t.room} tokens, and this needs {t.used + length(all)}."
+  for i, token in all
+    feed(m, t, token, i == length(all) - 1)
+  t.said = 0
+  t.waiting = -1
+
+# Asks a question the way that chat models expect it. The model says the answer through `next_piece`.
+fn ask(m: Model, t: Talk, question: text) or mistake
+  try ask_as(m, t, "You are a helpful assistant.", question)
+
+# The same with a first line that says who the model should be. It only counts for the first question.
+fn ask_as(m: Model, t: Talk, who: text, question: text) or mistake
+  let start = token_named(m, "<|im_start|>")
+  let end = token_named(m, "<|im_end|>")
+  if not m.chats or start < 0 or end < 0
+    fail "this model has no chat, or one that doesn't work yet. `tell` works with every model."
+  let all: [int] = []
+  if t.used == 0
+    add_turn(m, all, start, "system\n" + who, end)
+  else
+    # The answer before this one hasn't got its end yet.
+    push(all, end)
+    push_all(all, encode(m, "\n"))
+  add_turn(m, all, start, "user\n" + question, end)
+  push(all, start)
+  push_all(all, encode(m, "assistant\n"))
+  try tell_tokens(m, t, all)
+
+fn add_turn(m: Model, all: [int], start: int, what: text, end: int)
+  push(all, start)
+  push_all(all, encode(m, what))
+  push(all, end)
+  push_all(all, encode(m, "\n"))
+
+# Works out the next piece of the answer. `false` when the answer is finished or there is no more room.
+fn next_piece(m: Model, t: Talk) -> bool
+  t.piece = ""
+  while t.piece == ""
+    if t.waiting >= 0 and t.used < t.room
+      feed(m, t, t.waiting, true)
+      t.waiting = -1
+    if t.waiting >= 0 or t.said >= t.most or t.used == 0
+      return rest_of(t)
+    let token = pick(t)
+    if is_end(m, token)
+      return rest_of(t)
+    t.waiting = token
+    t.said += 1
+    # Only whole characters go out, and the rest waits for the next token.
+    let all = t.held + decode(m, token)
+    let whole = whole_letters(all)
+    t.piece = slice(all, 0, whole)
+    t.held = slice(all, whole, length(all))
+  return true
+
+fn is_end(m: Model, token: int) -> bool
+  return token == m.end or token == token_named(m, "<|im_end|>") or token == token_named(m, "<|endoftext|>")
+
+fn rest_of(t: Talk) -> bool
+  t.piece = t.held
+  t.held = ""
+  return t.piece != ""
+
+# How many bytes of a text are whole characters.
+fn whole_letters(what: text) -> int
+  let count = length(what)
+  for back in 1..min(4, count + 1)
+    let b = what[count - back]
+    if b >= 192
+      if b >= 240 and back < 4 or b >= 224 and back < 3 or back < 2
+        return count - back
+      return count
+    if b < 128
+      return count
+  return count
+
+# The tokens of a text.
+fn tokens_of(m: Model, what: text) -> [int]
+  return encode(m, what)
+
+# The tokens that fit best next, with their scores.
+fn best(t: Talk, count: int) -> [Choice]
+  return best_of(t.scores, count)

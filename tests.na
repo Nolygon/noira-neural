@@ -1,0 +1,136 @@
+# Tests with tiny models, which `tests/make_models.py` made. What the scores should be comes from llama.cpp, through `tests/reference.cpp`.
+use neural
+
+fn ints_in(row: text) -> [int]
+  let out: [int] = []
+  for word in split(row)
+    let n = int(word) else -1
+    push(out, n)
+  return out
+
+# How far the scores are from those of llama.cpp, in parts of 1.
+fn apart(talk: neural.Talk, rows: [text]) -> number64 or mistake
+  let squares: number64 = 0.0
+  let all: number64 = 0.0
+  for i in 0..length(talk.scores)
+    let there = try number64(rows[2 + i])
+    let far = number64(talk.scores[i]) - there
+    squares += far * far
+    all += there * there
+  return sqrt(squares / all)
+
+# llama.cpp keeps what it remembers of each word in 16 bits, and this library in 32, so the scores are always a little apart. With 8 or
+# 4 bits, one token hides that, because both round to the same whole numbers next. After more tokens, some of those numbers differ by 1,
+# and then the scores are further apart than with 16 bits.
+fn compare(name: text, short_limit: number64, limit: number64) or mistake
+  let model = try neural.open_model(f"tests/{name}.gguf")
+  for short in [true, false]
+    let file = "text"
+    let answer = name
+    let most: number64 = limit
+    if short
+      file = "one"
+      answer = name + "-one"
+      most = short_limit
+    let what = try read_file(f"tests/{file}.txt")
+    let rows = lines(try read_file(f"tests/{answer}.txt"))
+    expect(neural.tokens_of(model, what) == ints_in(rows[0]))
+    let talk = neural.new_talk(model, 0)
+    try neural.tell(model, talk, what)
+    let far = try apart(talk, rows)
+    if far > most
+      print(f"{answer} is {far} apart")
+    expect(far <= most)
+
+fn test_f32()
+  try compare("f32", 0.0005, 0.002)
+
+fn test_f16()
+  try compare("f16", 0.0005, 0.002)
+
+fn test_q8_0()
+  try compare("q8_0", 0.00001, 0.05)
+
+fn test_q4_0()
+  try compare("q4_0", 0.00001, 0.05)
+
+# The same bits on every system and processor.
+fn test_same_bits()
+  let sums: [int] = []
+  for name in ["f32", "f16", "q8_0", "q4_0"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let talk = neural.new_talk(model, 0)
+    try neural.tell(model, talk, "The cat, the cat")
+    let block = bytes(4)
+    let sum = 0
+    for score in talk.scores
+      put_number(block, 0, score)
+      sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
+    push(sums, sum)
+    neural.close_model(model)
+  expect(sums == [173272341, 242474306, 235721351, 572215461])
+
+# A second question goes on after the first, and all pieces together are what the tokens say.
+fn test_chat()
+  let model = try neural.open_model("tests/q8_0.gguf")
+  let talk = neural.new_talk(model, 0)
+  talk.most = 5
+  try neural.ask_as(model, talk, "a", "b")
+  expect(talk.used > 20)
+  let pieces = 0
+  while neural.next_piece(model, talk)
+    pieces += 1
+  expect(pieces <= 6)
+  let used = talk.used
+  try neural.ask(model, talk, "c")
+  expect(talk.used > used)
+
+fn test_heat()
+  let model = try neural.open_model("tests/q4_0.gguf")
+  let answers: [text] = []
+  for seed in [7, 7, 8]
+    let talk = neural.new_talk(model, 64)
+    talk.heat = 2.0
+    talk.seed = seed
+    talk.most = 12
+    try neural.tell(model, talk, "the cat")
+    let all = ""
+    while neural.next_piece(model, talk)
+      all += talk.piece
+    push(answers, all)
+  expect(answers[0] == answers[1])
+  expect(answers[0] != answers[2])
+
+fn test_no_room()
+  let model = try neural.open_model("tests/f16.gguf")
+  let talk = neural.new_talk(model, 4)
+  let said = ""
+  neural.tell(model, talk, "one two three") else problem
+    said = problem.message
+  expect(starts_with(said, "the conversation has room for 4 tokens"))
+  try neural.tell(model, talk, "cat")
+  while neural.next_piece(model, talk)
+    said = ""
+  expect(talk.used <= 4)
+
+fn why_not(path: text) -> text
+  let model = neural.open_model(path) else problem
+    return problem.message
+  return model.name
+
+fn cut_file(from: text, size: int, to: text) or mistake
+  let all = try read_file(from)
+  try write_file(to, slice(all, 0, size))
+
+fn test_bad_files()
+  expect(why_not("tests/none.gguf") == "can't open `tests/none.gguf`, because it isn't there.")
+  expect(why_not("tests/text.txt") == "can't use `tests/text.txt`: it isn't a GGUF file.")
+  let path = "build/short.gguf"
+  try create_folder("build")
+  # Wherever a file ends, there is an answer, and nothing reads behind the end.
+  let size = 0
+  while size < 60000
+    try cut_file("tests/q4_0.gguf", size, path)
+    expect(starts_with(why_not(path), "can't "))
+    size += 1187
+  try delete_file(path)

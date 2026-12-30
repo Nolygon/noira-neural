@@ -1,0 +1,90 @@
+# Opens huge files without reading them. The system shows the file as memory and only fetches the parts that somebody reads, and
+# several programs with the same file share them. Noira reads `bytes` and lists, not memory at an address, so `copy_bytes` and
+# `copy_numbers` bring a piece at a time into one of those.
+
+library "libc.so.6", "libSystem.B.dylib"
+  fn u_open(path: text, how: int32) -> int32 = "open"
+  fn u_seek(file: int32, at: int, from: int32) -> int = "lseek"
+  fn u_map(at: int, size: int, may: int32, how: int32, file: int32, from: int) -> int = "mmap"
+  fn u_unmap(at: int, size: int) -> int32 = "munmap"
+  fn u_close(file: int32) -> int32 = "close"
+  fn u_copy(to: bytes, from: int, size: int) -> int = "memcpy"
+  fn u_copy_numbers(to: [number], from: int, size: int) -> int = "memcpy"
+
+library "kernel32.dll"
+  fn w_open(path: bytes, how: int32, share: int32, safety: int, when: int32, flags: int32, like: int) -> int = "CreateFileW"
+  fn w_wide(page: int32, how: int32, from: text, size: int32, to: bytes, room: int32) -> int32 = "MultiByteToWideChar"
+  fn w_size(file: int, size: bytes) -> int32 = "GetFileSizeEx"
+  fn w_map(file: int, safety: int, how: int32, high: int32, low: int32, name: int) -> int = "CreateFileMappingW"
+  fn w_view(map: int, how: int32, high: int32, low: int32, size: int) -> int = "MapViewOfFile"
+  fn w_end_view(view: int) -> int32 = "UnmapViewOfFile"
+  fn w_close(which: int) -> int32 = "CloseHandle"
+  fn w_copy(to: bytes, from: int, size: int) = "RtlMoveMemory"
+  fn w_copy_numbers(to: [number], from: int, size: int) = "RtlMoveMemory"
+
+# `at` is the address of the first byte.
+record Mapped at=0 size=0
+
+fn map_file(path: text) -> Mapped or mistake
+  if not exists(path)
+    fail f"can't open `{path}`, because it isn't there."
+  let m = Mapped()
+  if platform() == "windows"
+    let wide = bytes(length(path) * 2 + 2)
+    w_wide(65001, 0, path, length(path), wide, length(path))
+    # To read, while others may read too.
+    let file = w_open(wide, -2147483648, 1, 0, 3, 0, 0)
+    if file == -1
+      fail f"can't open `{path}`."
+    let size = bytes(8)
+    w_size(file, size)
+    m.size = long_at(size, 0)
+    if m.size > 0
+      let map = w_map(file, 0, 2, 0, 0, 0)
+      if map != 0
+        m.at = w_view(map, 4, 0, 0, 0)
+        # The view keeps both open for as long as it is there.
+        w_close(map)
+    w_close(file)
+  else
+    let file = u_open(path, 0)
+    if file < 0
+      fail f"can't open `{path}`."
+    m.size = u_seek(file, 0, 2)
+    if m.size > 0
+      m.at = u_map(0, m.size, 1, 2, file, 0)
+      if m.at == -1
+        m.at = 0
+    u_close(file)
+  if m.at == 0
+    fail f"can't read `{path}` as a file."
+  return m
+
+# Gives a file back that `map_file` opened. Nothing may read from it after this.
+fn unmap_file(at: int, size: int)
+  if platform() == "windows"
+    w_end_view(at)
+  else
+    u_unmap(at, size)
+
+# Copies `size` bytes from an address to the start of `to`.
+fn copy_bytes(to: bytes, from: int, size: int)
+  if size > length(to)
+    expect(size <= length(to))
+  if platform() == "windows"
+    w_copy(to, from, size)
+  else
+    u_copy(to, from, size)
+
+# The same for `count` numbers of 32 bits.
+fn copy_numbers(to: [number], from: int, count: int)
+  if count > length(to)
+    expect(count <= length(to))
+  if platform() == "windows"
+    w_copy_numbers(to, from, count * 4)
+  else
+    u_copy_numbers(to, from, count * 4)
+
+# The 64 bits at a place, with the lowest byte first.
+fn long_at(block: bytes, at: int) -> int
+  return bit_or(bit_and(get_int32(block, at), 4294967295), shift_left(get_int32(block, at + 4), 32))

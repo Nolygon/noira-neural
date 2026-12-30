@@ -1,0 +1,165 @@
+# All the math that a model needs, for the processor. Another device, such as a graphics card, gets a file of its own with the same
+# functions. The layers in `layers.na` only call these, so they stay as they are.
+#
+# Weights with 8 or 4 bits are multiplied as whole numbers. For that, `pack` turns the numbers of a layer into whole numbers with 8 bits
+# first, in blocks of 32 with a scale for each. The sum of a block is exact, so the results are the same on every processor.
+use mapped
+use formats
+use curves
+
+# Room to work in. `raw` has one row of weights as it is in the file, and `row` the same as numbers. `packed` and `scales` are what
+# `pack` made.
+record Cpu half_of:[number] raw:bytes row:[number] packed:bytes scales:[number]
+
+# `widest` is how many numbers the longest row has.
+fn new_cpu(widest: int) -> Cpu
+  let blocks = (widest + 31) // 32
+  return Cpu(half_of=halves(), raw=bytes(blocks * 128), row=filled(blocks * 32, 0.0), packed=bytes(blocks * 32), scales=filled(blocks, 0.0))
+
+# Each row of the table times `x`, added up: `out[r]` is what row `r` gives.
+fn multiply(c: Cpu, t: Table, x: [number], out: [number])
+  expect(length(x) == t.columns)
+  expect(length(out) == t.rows)
+  match t.format
+    Format.f32
+      for r in 0..t.rows
+        copy_numbers(c.row, t.at + r * t.row_bytes, t.columns)
+        out[r] = dot(c.row, x, t.columns)
+    Format.f16
+      for r in 0..t.rows
+        read_row(c, t, r, c.row)
+        out[r] = dot(c.row, x, t.columns)
+    Format.q8_0
+      pack(c, x)
+      for r in 0..t.rows
+        copy_bytes(c.raw, t.at + r * t.row_bytes, t.row_bytes)
+        out[r] = dot_q8_0(c.raw, c.packed, c.scales, c.half_of, t.columns // 32)
+    Format.q4_0
+      pack(c, x)
+      for r in 0..t.rows
+        copy_bytes(c.raw, t.at + r * t.row_bytes, t.row_bytes)
+        out[r] = dot_q4_0(c.raw, c.packed, c.scales, c.half_of, t.columns // 32)
+
+# One row of a table as numbers.
+fn read_row(c: Cpu, t: Table, row: int, out: [number])
+  expect(row >= 0 and row < t.rows)
+  copy_bytes(c.raw, t.at + row * t.row_bytes, t.row_bytes)
+  unpack(t.format, c.raw, t.columns, c.half_of, out)
+
+# Four sums side by side, because the processor can work on them at the same time.
+fn dot(a: [number], b: [number], count: int) -> number
+  let s0 = 0.0
+  let s1 = 0.0
+  let s2 = 0.0
+  let s3 = 0.0
+  let fours = count // 4
+  for i in 0..fours
+    s0 += a[i * 4] * b[i * 4]
+    s1 += a[i * 4 + 1] * b[i * 4 + 1]
+    s2 += a[i * 4 + 2] * b[i * 4 + 2]
+    s3 += a[i * 4 + 3] * b[i * 4 + 3]
+  for i in fours * 4..count
+    s0 += a[i] * b[i]
+  return s0 + s1 + (s2 + s3)
+
+# Turns `x` into whole numbers from -127 to 127. The largest of each 32 becomes 127 or -127. This rounds in the same way as llama.cpp, which keeps
+# each scale in 16 bits, so that the results of both can be compared.
+fn pack(c: Cpu, x: [number])
+  for b in 0..length(x) // 32
+    let most = 0.0
+    for i in 0..32
+      most = max(most, abs(x[b * 32 + i]))
+    let scale = most / 127.0
+    let by = 0.0
+    if scale > 0.0
+      by = 1.0 / scale
+    c.scales[b] = with_16_bits(scale)
+    for i in 0..32
+      put_byte(c.packed, b * 32 + i, bit_and(round_whole(x[b * 32 + i] * by), 255))
+
+# The nearest whole number, and the even one for a half.
+fn round_whole(x: number) -> int
+  let low = floor(x)
+  let n = int(low)
+  if x - low > 0.5 or x - low == 0.5 and n % 2 == 1
+    n += 1
+  return n
+
+fn dot_q8_0(raw: bytes, packed: bytes, scales: [number], half_of: [number], blocks: int) -> number
+  let total = 0.0
+  for b in 0..blocks
+    let at = b * 34
+    total += number(block_q8_0(raw, at + 2, packed, b * 32)) * (half_of[two_bytes(raw, at)] * scales[b])
+  return total
+
+# `bit_xor(n, 128) - 128` is the byte `n` with a sign.
+fn block_q8_0(raw: bytes, at: int, packed: bytes, from: int) -> int
+  let sum = 0
+  for i in 0..32
+    sum += (bit_xor(get_byte(raw, at + i), 128) - 128) * (bit_xor(get_byte(packed, from + i), 128) - 128)
+  return sum
+
+fn dot_q4_0(raw: bytes, packed: bytes, scales: [number], half_of: [number], blocks: int) -> number
+  let total = 0.0
+  for b in 0..blocks
+    let at = b * 18
+    total += number(block_q4_0(raw, at + 2, packed, b * 32)) * (half_of[two_bytes(raw, at)] * scales[b])
+  return total
+
+fn block_q4_0(raw: bytes, at: int, packed: bytes, from: int) -> int
+  let sum = 0
+  for i in 0..16
+    let two = get_byte(raw, at + i)
+    sum += (bit_and(two, 15) - 8) * (bit_xor(get_byte(packed, from + i), 128) - 128) + (shift_right(two, 4) - 8) * (bit_xor(get_byte(packed, from + 16 + i), 128) - 128)
+  return sum
+
+# `into[i] += x[i]`
+fn add(into: [number], x: [number])
+  for i in 0..length(into)
+    into[i] += x[i]
+
+# Scales `x` so that the mean of its squares is 1, and then each number by its weight.
+fn normalize(x: [number], weights: [number], epsilon: number, out: [number])
+  let sum: number64 = 0.0
+  for i in 0..length(x)
+    sum += number64(x[i] * x[i])
+  let by = 1.0 / sqrt(number(sum / number64(length(x))) + epsilon)
+  for i in 0..length(x)
+    out[i] = x[i] * by * weights[i]
+
+# `x * sigmoid(x) * by`, the gate between the two halves of the thinking part of a layer.
+fn gate(x: [number], by: [number])
+  for i in 0..length(x)
+    x[i] = x[i] / (1.0 + power_of_e(-x[i])) * by[i]
+
+# Turns numbers into shares that add up to 1. Larger ones get much more.
+fn shares(x: [number], count: int)
+  let most = x[0]
+  for i in 0..count
+    most = max(most, x[i])
+  let sum: number64 = 0.0
+  for i in 0..count
+    x[i] = power_of_e(x[i] - most)
+    sum += number64(x[i])
+  let by = number(1.0 / sum)
+  for i in 0..count
+    x[i] *= by
+
+# What the words so far say to one head. `keys` has a line of `room` places for each number of a key, so that the loop goes along the
+# words, eight at a time. `values` has one line for each word. Both begin at `key_at` and `value_at`.
+fn attend(query: [number], query_at: int, keys: [number], key_at: int, values: [number], value_at: int, room: int, count: int, size: int, scale: number, scores: [number], out: [number], out_at: int)
+  for i in 0..count
+    scores[i] = 0.0
+  for d in 0..size
+    let q = query[query_at + d] * scale
+    let from = key_at + d * room
+    for i in 0..count
+      scores[i] += q * keys[from + i]
+  shares(scores, count)
+  for d in 0..size
+    out[out_at + d] = 0.0
+  for i in 0..count
+    let share = scores[i]
+    let from = value_at + i * size
+    for d in 0..size
+      out[out_at + d] += share * values[from + d]

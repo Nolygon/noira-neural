@@ -1,0 +1,54 @@
+# Picks the next token from the scores of all.
+use neural
+use curves
+
+fn pick(t: Talk) -> int
+  let scores = t.scores
+  if t.heat <= 0.0
+    let best = 0
+    for i in 0..length(scores)
+      if scores[i] > scores[best]
+        best = i
+    return best
+  let top = best_of(scores, clamp(t.few, 1, length(scores)))
+  let shares: [number] = []
+  let all = 0.0
+  for c in top
+    let share = power_of_e((c.score - top[0].score) / t.heat)
+    push(shares, share)
+    all += share
+  let sum = 0.0
+  let count = 0
+  while count < length(shares) and (count == 0 or sum < t.enough * all)
+    sum += shares[count]
+    count += 1
+  let left = chance(t) * sum
+  for i in 0..count
+    left -= shares[i]
+    if left < 0.0
+      return top[i].token
+  return top[count - 1].token
+
+# The `few` best, the best one first. When two are the same, the lower token comes first.
+fn best_of(scores: [number], few: int) -> [Choice]
+  let top: [Choice] = []
+  for i in 0..length(scores)
+    let score = scores[i]
+    if length(top) == few and score <= top[few - 1].score
+      continue
+    if length(top) == few
+      pop(top)
+    let at = length(top)
+    while at > 0 and top[at - 1].score < score
+      at -= 1
+    insert(top, at, Choice(score=score, token=i))
+  return top
+
+# A number from 0 up to 1, from the generator SplitMix64.
+fn chance(t: Talk) -> number
+  t.seed = wrapping_add(t.seed, -7046029254386353131)
+  let z = t.seed
+  z = wrapping_mul(bit_xor(z, unsigned_shift_right(z, 30)), -4658895280553007687)
+  z = wrapping_mul(bit_xor(z, unsigned_shift_right(z, 27)), -7723592293110705685)
+  z = bit_xor(z, unsigned_shift_right(z, 31))
+  return number(unsigned_shift_right(z, 40)) / 16777216.0

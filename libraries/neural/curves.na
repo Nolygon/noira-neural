@@ -1,0 +1,68 @@
+# The powers and logarithms that Noira doesn't have. They only add, multiply and divide, so they give the same bits everywhere.
+
+const ln_two: number64 = 0.6931471805599453
+
+# e to the power of `x`. Below -87 it is 0, and above 88 it stays at the value for 88.
+fn power_of_e(x: number) -> number
+  if x < -87.0
+    return 0.0
+  if x > 88.0
+    x = 88.0
+  let n = int(floor(x * 1.442695 + 0.5))
+  # What is left is at most half of ln 2.
+  let r = x - number(n) * 0.693359375 + number(n) * 0.00021219444
+  let sum = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * (0.008333334 + r * 0.0013888889)))))
+  return sum * two_to(n)
+
+# 2 to a power from -126 to 127.
+fn two_to(n: int) -> number
+  return number(number64_of_bits(shift_left(n + 1023, 52)))
+
+# The same with 64 bits, for tables that are made once.
+fn long_power_of_e(x: number64) -> number64
+  let n = int(floor(x / ln_two + 0.5))
+  let r = x - number64(n) * ln_two
+  let sum: number64 = 1.0
+  let part: number64 = 1.0
+  for i in 1..20
+    part = part * r / number64(i)
+    sum += part
+  return sum * number64_of_bits(shift_left(n + 1023, 52))
+
+# The logarithm to the base e of a number above 0.
+fn logarithm(x: number64) -> number64
+  let bits = number64_bits(x)
+  let n = shift_right(bits, 52) - 1023
+  let m = number64_of_bits(bit_or(bit_and(bits, 4503599627370495), 4607182418800017408))
+  if m > 1.4142135623730951
+    m = m / 2.0
+    n += 1
+  let y = (m - 1.0) / (m + 1.0)
+  let square = y * y
+  let sum: number64 = 0.0
+  let part = y
+  for i in 0..20
+    sum += part / number64(2 * i + 1)
+    part = part * square
+  return 2.0 * sum + number64(n) * ln_two
+
+fn is_near(a: number64, b: number64) -> bool
+  return abs(a - b) <= abs(b) * 0.0000000000001
+
+fn test_long_curves()
+  expect(is_near(long_power_of_e(1.0), 2.718281828459045))
+  expect(is_near(long_power_of_e(-2.5), 0.0820849986238988))
+  expect(is_near(logarithm(10.0), 2.302585092994046))
+  expect(is_near(logarithm(0.001), -6.907755278982137))
+
+fn test_power_of_e()
+  let x: number64 = -86.0
+  while x < 88.0
+    let small = number(x)
+    let right = long_power_of_e(number64(small))
+    if abs(number64(power_of_e(small)) - right) > right * 0.0000005
+      expect(power_of_e(small) == number(right))
+    x += 0.0371
+  expect(power_of_e(0.0) == 1.0)
+  expect(power_of_e(-1000.0) == 0.0)
+  expect(power_of_e(1000.0) == power_of_e(88.0))

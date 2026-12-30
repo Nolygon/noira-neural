@@ -1,0 +1,219 @@
+# Reads model files with the ending `.gguf`, version 2 and 3. They begin with facts about the model, such as how many layers it has.
+# Then comes a list of tables with their names, sizes and places, and then the tables themselves, which stay in the file.
+#
+# A file comes from somebody else, so every size and place in it is checked before anything uses it.
+use mapped
+use formats
+
+# `at` is where the first item is in `head`, and `kind` what the items are, with the numbers of the format: 4 is a whole number of
+# 32 bits, 5 the same with a sign, 6 a number and 8 a text.
+record Series at=0 count=0 kind=0
+
+# `base` is the address of the first byte of the file, `size` how many it has, and `head` a copy of everything in front of the tables.
+record Gguf base=0 size=0 head:bytes at=0 ints:{text: int} numbers:{text: number64} texts:{text: text} series:{text: Series} tables:{text: Table}
+
+const largest = 4294967295
+
+fn open_gguf(path: text) -> Gguf or mistake
+  let m = try map_file(path)
+  let g = Gguf(base=m.at, size=m.size)
+  # Nobody knows how long the part in front is, so this begins with a small piece and doubles it until everything is in there.
+  let size = 1048576
+  while true
+    if size > g.size
+      size = g.size
+    g.head = bytes(size)
+    copy_bytes(g.head, g.base, size)
+    let done = read_head(g) else problem
+      unmap_file(g.base, g.size)
+      fail f"can't use `{path}`: {problem.message}"
+    if done
+      return g
+    if size == g.size
+      unmap_file(g.base, g.size)
+      fail f"can't use `{path}`: it ends too early."
+    size *= 2
+
+# `false` when `head` is too short for it.
+fn read_head(g: Gguf) -> bool or mistake
+  g.at = 0
+  g.ints = {}
+  g.numbers = {}
+  g.texts = {}
+  g.series = {}
+  g.tables = {}
+  if not has(g, 24)
+    return false
+  if get_int32(g.head, 0) != 1179993927
+    fail "it isn't a GGUF file."
+  let edition = get_int32(g.head, 4)
+  if edition != 2 and edition != 3
+    fail f"it has version {edition} of GGUF, and only 2 and 3 work."
+  let tables = long_at(g.head, 8)
+  let facts = long_at(g.head, 16)
+  if tables < 0 or tables > 1000000 or facts < 0 or facts > 1000000
+    fail "it is damaged."
+  g.at = 24
+  for i in 0..facts
+    if not (try read_fact(g))
+      return false
+  for i in 0..tables
+    if not (try read_table(g))
+      return false
+  let step = get(g.ints, "general.alignment", 32)
+  if step < 1 or step > 1048576
+    fail "it is damaged."
+  let from = (g.at + step - 1) // step * step
+  for name, t in g.tables
+    let left = g.size - from - t.at
+    if t.at % step != 0 or t.at > g.size or left < 0 or t.rows > left // t.row_bytes
+      fail f"`{name}` isn't in it completely. Is the download finished?"
+    t.at += from + g.base
+  return true
+
+fn has(g: Gguf, size: int) -> bool
+  return size >= 0 and size <= length(g.head) - g.at
+
+# The place of the next text, or -1 when it isn't in `head`. `g.at` goes behind it.
+fn skip_text(g: Gguf) -> int
+  if not has(g, 8)
+    return -1
+  let size = long_at(g.head, g.at)
+  if size < 0 or size > length(g.head) or not has(g, 8 + size)
+    return -1
+  let at = g.at
+  g.at += 8 + size
+  return at
+
+# The text that begins at a place from `skip_text`.
+fn text_at(g: Gguf, at: int) -> text
+  let letters: [int] = []
+  for i in at + 8..at + 8 + long_at(g.head, at)
+    push(letters, get_byte(g.head, i))
+  return from_bytes(letters)
+
+# How many bytes a value takes, or 0 for those without a fixed size.
+fn size_of(kind: int) -> int
+  if kind == 0 or kind == 1 or kind == 7
+    return 1
+  if kind == 2 or kind == 3
+    return 2
+  if kind == 4 or kind == 5 or kind == 6
+    return 4
+  if kind == 10 or kind == 11 or kind == 12
+    return 8
+  return 0
+
+fn whole_at(g: Gguf, at: int, kind: int) -> int
+  let size = size_of(kind)
+  if size == 8
+    return long_at(g.head, at)
+  let n = 0
+  for i in 0..size
+    n += shift_left(get_byte(g.head, at + i), 8 * i)
+  let half = shift_left(1, 8 * size - 1)
+  if (kind == 1 or kind == 3 or kind == 5) and n >= half
+    n -= 2 * half
+  return n
+
+fn read_fact(g: Gguf) -> bool or mistake
+  let name_at = skip_text(g)
+  if name_at < 0 or not has(g, 4)
+    return false
+  let name = text_at(g, name_at)
+  let kind = get_int32(g.head, g.at)
+  g.at += 4
+  if kind == 8
+    let at = skip_text(g)
+    if at < 0
+      return false
+    g.texts[name] = text_at(g, at)
+    return true
+  if kind == 9
+    if not has(g, 12)
+      return false
+    let s = Series(kind=get_int32(g.head, g.at), count=long_at(g.head, g.at + 4), at=g.at + 12)
+    g.at += 12
+    if s.count < 0 or s.count > largest
+      fail "it is damaged."
+    if s.kind == 8
+      for i in 0..s.count
+        if skip_text(g) < 0
+          return false
+    else
+      if size_of(s.kind) == 0
+        fail f"`{name}` has values of an unknown kind."
+      if not has(g, s.count * size_of(s.kind))
+        return false
+      g.at += s.count * size_of(s.kind)
+    g.series[name] = s
+    return true
+  let size = size_of(kind)
+  if size == 0
+    fail f"`{name}` has a value of an unknown kind."
+  if not has(g, size)
+    return false
+  if kind == 6
+    g.numbers[name] = number64(get_number(g.head, g.at))
+  else if kind == 12
+    g.numbers[name] = get_number64(g.head, g.at)
+  else
+    g.ints[name] = whole_at(g, g.at, kind)
+  g.at += size
+  return true
+
+fn read_table(g: Gguf) -> bool or mistake
+  let name_at = skip_text(g)
+  if name_at < 0 or not has(g, 4)
+    return false
+  let name = text_at(g, name_at)
+  let count = get_int32(g.head, g.at)
+  g.at += 4
+  if count < 1 or count > 4
+    fail f"`{name}` is damaged."
+  if not has(g, count * 8 + 12)
+    return false
+  let sizes = [1, 1, 1, 1]
+  for i in 0..count
+    sizes[i] = long_at(g.head, g.at + i * 8)
+    if sizes[i] < 1 or sizes[i] > 2147483647
+      fail f"`{name}` is damaged."
+  if sizes[2] != 1 or sizes[3] != 1
+    fail f"`{name}` has more than two directions, which doesn't work yet."
+  g.at += count * 8
+  let kind = get_int32(g.head, g.at)
+  let at = long_at(g.head, g.at + 4)
+  g.at += 12
+  if at < 0
+    fail f"`{name}` is damaged."
+  let format = format_of(kind) else problem
+    fail f"`{name}` has weights in a format that doesn't work yet: {problem.message}"
+  if sizes[0] % block_of(format) != 0
+    fail f"`{name}` is damaged."
+  g.tables[name] = Table(name=name, format=format, columns=sizes[0], rows=sizes[1], row_bytes=sizes[0] // block_of(format) * block_bytes(format), at=at)
+  return true
+
+# All texts of a series, such as the words that a model knows.
+fn texts_of(g: Gguf, name: text) -> [text] or mistake
+  let s = get(g.series, name, none)
+  if not s
+    fail f"`{name}` is missing."
+  if s.kind != 8
+    fail f"`{name}` has something other than texts."
+  let out: [text] = []
+  let at = s.at
+  for i in 0..s.count
+    push(out, text_at(g, at))
+    at += 8 + long_at(g.head, at)
+  return out
+
+fn ints_of(g: Gguf, name: text) -> [int] or mistake
+  let s = get(g.series, name, none)
+  if not s
+    fail f"`{name}` is missing."
+  if s.kind == 6 or s.kind == 8 or s.kind == 12
+    fail f"`{name}` has something other than whole numbers."
+  let out: [int] = []
+  for i in 0..s.count
+    push(out, whole_at(g, s.at + i * size_of(s.kind), s.kind))
+  return out

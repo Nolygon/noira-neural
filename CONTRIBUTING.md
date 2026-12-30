@@ -1,0 +1,41 @@
+# Working on noira-neural
+
+```sh
+noira test tests.na                       # whole models, against llama.cpp
+noira test libraries/neural/formats.na    # weights
+noira test libraries/neural/curves.na     # powers and logarithms
+noira build main.na --out build/noira-neural
+```
+
+## How it fits together
+
+- `neural.na` has what programs use, and the records `Model` and `Talk`.
+- `mapped.na` opens a file as memory. `gguf.na` reads what is in it and trusts nothing there.
+- `tokens.na` turns text into tokens and back. `letters.txt` says which characters are letters, and which are numbers.
+- `layers.na` is the model itself. It never asks for the format of weights or for the device.
+- `formats.na` has the formats of weights, and `cpu.na` all the math for the processor.
+- `pick.na` picks the next token.
+
+**A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `multiply` in `cpu.na`. **A new device** gets a file with the functions of `cpu.na`. Neither changes `layers.na`.
+
+## Comparing with llama.cpp
+
+The tiny models in `tests` have random weights, and the `.txt` files say what llama.cpp makes of them. To make both again, build llama.cpp without shared libraries (`-DBUILD_SHARED_LIBS=OFF`), then `tests/reference.cpp` with its `include` and `ggml/include` folders and its libraries `llama`, `ggml`, `ggml-cpu` and `ggml-base`:
+
+```sh
+python3 tests/make_models.py tests
+./reference tests/q8_0.gguf 1 20 < tests/text.txt | sed '$d' > tests/q8_0.txt
+./reference tests/q8_0.gguf 1 1 < tests/one.txt | sed '$d' > tests/q8_0-one.txt
+```
+
+`compare.na` does the same with any model and text:
+
+```sh
+noira build compare.na --out build/compare
+./reference MODEL.gguf 1 40 < TEXT.txt > REFERENCE.txt
+build/compare MODEL.gguf TEXT.txt REFERENCE.txt
+```
+
+## Commits
+
+Commits are named `vX.Y.Z: What changed`, and each one raises the version in `neural.na`.

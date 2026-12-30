@@ -1,0 +1,165 @@
+# The layers of a model, one after the other. Nothing here knows how weights are written down or which device does the math: that is
+# in `formats.na` and `cpu.na`.
+#
+# Each layer first lets the new word look at all words so far (`look`), and then thinks about what it saw (`think`). Both add their
+# result to the numbers of the word. This is how Llama and Qwen 2 work, and many others are close to it.
+use gguf
+use neural
+use formats
+use cpu
+use curves
+
+fn read_layers(g: Gguf, m: Model) or mistake
+  let kind = get(g.texts, "general.architecture", "")
+  if kind != "llama" and kind != "qwen2"
+    fail f"models of the kind `{kind}` don't work yet. `llama` and `qwen2` do."
+  m.kind = kind
+  m.halves = kind == "qwen2"
+  m.width = try fact(g, kind + ".embedding_length")
+  m.heads = try fact(g, kind + ".attention.head_count")
+  m.shared = get(g.ints, kind + ".attention.head_count_kv", m.heads)
+  m.inner = try fact(g, kind + ".feed_forward_length")
+  m.longest = try fact(g, kind + ".context_length")
+  m.epsilon = number(get(g.numbers, kind + ".attention.layer_norm_rms_epsilon", 0.00001))
+  let count = try fact(g, kind + ".block_count")
+  if m.shared < 1 or m.width % m.heads != 0 or m.heads % m.shared != 0
+    fail "its heads don't fit its width."
+  m.each = m.width // m.heads
+  if m.each % 2 != 0 or get(g.ints, kind + ".attention.key_length", m.each) != m.each or get(g.ints, kind + ".rope.dimension_count", m.each) != m.each
+    fail "its heads have a size that doesn't work yet."
+  if contains(g.tables, "rope_freqs.weight") or get(g.texts, kind + ".rope.scaling.type", "none") != "none"
+    fail "it stretches the places of words, which doesn't work yet."
+  if get(g.ints, kind + ".expert_count", 0) > 0
+    fail "it is made of several experts, which doesn't work yet."
+  let base = get(g.numbers, kind + ".rope.freq_base", 10000.0)
+  if base <= 0.0
+    fail "it is damaged."
+  for i in 0..m.each // 2
+    push(m.slowness, number(long_power_of_e(logarithm(base) * number64(-2 * i) / number64(m.each))))
+  let words = get(g.tables, "token_embd.weight", none)
+  if not words
+    fail "`token_embd.weight` is missing."
+  m.words = words.rows
+  m.table = try add_table(m, g, "token_embd.weight", m.width, m.words)
+  if contains(g.tables, "output.weight")
+    m.out = try add_table(m, g, "output.weight", m.width, m.words)
+  else
+    m.out = m.table
+  m.out_norm = try numbers_of(m, g, "output_norm.weight", m.width)
+  let less = m.each * m.shared
+  for i in 0..count
+    let of = f"blk.{i}."
+    push(m.layers, Layer(look_norm=try numbers_of(m, g, of + "attn_norm.weight", m.width), query=try add_table(m, g, of + "attn_q.weight", m.width, m.width), key=try add_table(m, g, of + "attn_k.weight", m.width, less), value=try add_table(m, g, of + "attn_v.weight", m.width, less), look_out=try add_table(m, g, of + "attn_output.weight", m.width, m.width), think_norm=try numbers_of(m, g, of + "ffn_norm.weight", m.width), gate=try add_table(m, g, of + "ffn_gate.weight", m.width, m.inner), up=try add_table(m, g, of + "ffn_up.weight", m.width, m.inner), down=try add_table(m, g, of + "ffn_down.weight", m.inner, m.width)))
+    let layer = m.layers[i]
+    if contains(g.tables, of + "attn_q.bias")
+      layer.query_bias = try numbers_of(m, g, of + "attn_q.bias", m.width)
+    if contains(g.tables, of + "attn_k.bias")
+      layer.key_bias = try numbers_of(m, g, of + "attn_k.bias", less)
+    if contains(g.tables, of + "attn_v.bias")
+      layer.value_bias = try numbers_of(m, g, of + "attn_v.bias", less)
+
+fn fact(g: Gguf, name: text) -> int or mistake
+  let n = get(g.ints, name, 0)
+  if n < 1 or n > 16777216
+    fail f"`{name}` is missing or can't be right."
+  return n
+
+fn add_table(m: Model, g: Gguf, name: text, columns: int, rows: int) -> int or mistake
+  let t = get(g.tables, name, none)
+  if not t
+    fail f"`{name}` is missing."
+  if t.columns != columns or t.rows != rows
+    fail f"`{name}` has {t.columns} by {t.rows} weights, and not {columns} by {rows}."
+  push(m.tables, copy(t))
+  return length(m.tables) - 1
+
+# A table with one row, as numbers.
+fn numbers_of(m: Model, g: Gguf, name: text, count: int) -> [number] or mistake
+  let t = try add_table(m, g, name, count, 1)
+  let out = filled(count, 0.0)
+  read_row(new_cpu(count), m.tables[t], 0, out)
+  pop(m.tables)
+  return out
+
+fn new_talk_of(m: Model, room: int) -> Talk
+  let less = m.each * m.shared
+  let s = Talk(room=room, cpu=new_cpu(max(m.width, m.inner)), scores=filled(m.words, 0.0), word=filled(m.width, 0.0), normed=filled(m.width, 0.0), seen=filled(m.width, 0.0), query=filled(m.width, 0.0), key=filled(less, 0.0), value=filled(less, 0.0), shares=filled(room, 0.0), gated=filled(m.inner, 0.0), upped=filled(m.inner, 0.0), cos=filled(m.each // 2, 0.0), sin=filled(m.each // 2, 0.0))
+  for layer in m.layers
+    push(s.keys, Kept(numbers=filled(room * less, 0.0)))
+    push(s.values, Kept(numbers=filled(room * less, 0.0)))
+  return s
+
+# Adds one token to the conversation. `s.scores` only changes when `wants_scores`, because that takes a good part of the time and only the
+# last token of a question needs it.
+fn feed(m: Model, s: Talk, token: int, wants_scores: bool)
+  expect(token >= 0 and token < m.words)
+  expect(s.used < s.room)
+  let c = s.cpu
+  if not c
+    return
+  read_row(c, m.tables[m.table], token, s.word)
+  for i in 0..m.each // 2
+    let angle = number(s.used) * m.slowness[i]
+    s.cos[i] = cos(angle)
+    s.sin[i] = sin(angle)
+  for i, layer in m.layers
+    normalize(s.word, layer.look_norm, m.epsilon, s.normed)
+    look(m, s, c, layer, i)
+    add(s.word, s.normed)
+    normalize(s.word, layer.think_norm, m.epsilon, s.normed)
+    think(m, s, c, layer)
+    add(s.word, s.normed)
+  s.used += 1
+  if wants_scores
+    normalize(s.word, m.out_norm, m.epsilon, s.normed)
+    multiply(c, m.tables[m.out], s.normed, s.scores)
+
+# Changes `s.normed` to what the word learns from those before it and from itself.
+fn look(m: Model, s: Talk, c: Cpu, layer: Layer, which: int)
+  multiply_and_add(c, m.tables[layer.query], layer.query_bias, s.normed, s.query)
+  multiply_and_add(c, m.tables[layer.key], layer.key_bias, s.normed, s.key)
+  multiply_and_add(c, m.tables[layer.value], layer.value_bias, s.normed, s.value)
+  for head in 0..m.heads
+    turn(m, s, s.query, head * m.each)
+  for head in 0..m.shared
+    turn(m, s, s.key, head * m.each)
+  let keys = s.keys[which].numbers
+  let values = s.values[which].numbers
+  for i in 0..length(s.key)
+    keys[i * s.room + s.used] = s.key[i]
+  for head in 0..m.shared
+    let from = head * m.each
+    let to = from * s.room + s.used * m.each
+    for d in 0..m.each
+      values[to + d] = s.value[from + d]
+  let scale = 1.0 / sqrt(number(m.each))
+  let sharing = m.heads // m.shared
+  for head in 0..m.heads
+    let from = head // sharing * m.each * s.room
+    attend(s.query, head * m.each, keys, from, values, from, s.room, s.used + 1, m.each, scale, s.shares, s.seen, head * m.each)
+  multiply(c, m.tables[layer.look_out], s.seen, s.normed)
+
+fn multiply_and_add(c: Cpu, t: Table, bias: [number], x: [number], out: [number])
+  multiply(c, t, x, out)
+  if length(bias) > 0
+    add(out, bias)
+
+# Turns pairs of numbers of a head by an angle that depends on the place of the word. That is how a model knows the order of words.
+fn turn(m: Model, s: Talk, x: [number], at: int)
+  let half = m.each // 2
+  for i in 0..half
+    let a = at + 2 * i
+    let b = a + 1
+    if m.halves
+      a = at + i
+      b = a + half
+    let left = x[a]
+    let right = x[b]
+    x[a] = left * s.cos[i] - right * s.sin[i]
+    x[b] = left * s.sin[i] + right * s.cos[i]
+
+fn think(m: Model, s: Talk, c: Cpu, layer: Layer)
+  multiply(c, m.tables[layer.gate], s.normed, s.gated)
+  multiply(c, m.tables[layer.up], s.normed, s.upped)
+  gate(s.gated, s.upped)
+  multiply(c, m.tables[layer.down], s.gated, s.normed)

@@ -1,0 +1,58 @@
+# Runs the tests on every system. The scores of the tiny models have to be the same to the last bit on all of them.
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NOIRA: https://github.com/Nolygon/Noira/releases/download/compiler-v0.3.59
+  # Noira 0.3.191, which has no release yet, so the last release builds it first.
+  NOIRA_COMMIT: c3090254eccb09993dd8f6a4983d471ecd94d09a301c3abfb3cc5070bf54313f
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: ubuntu-latest
+            file: noira
+            sha256: 4e0c61e9bb57ca4bacdbac9c8c99243171f86ccc863938be114f39517ddcc2ce
+          - system: windows-latest
+            file: noira.exe
+            sha256: c10fc4b219317530760e13d690c1f08b929f38f2d980ce398274ca44cbc1ed13
+          - system: macos-latest
+            file: noira-mac
+            sha256: 567e562e8ed608d76bf9b3b22b09297afba82330eed1bcb13fe456d1d7c547ea
+    name: test (${{ matrix.system }})
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Noira 0.3.191
+        run: |
+          mkdir -p build
+          curl -fsSL -o build/old.exe "$NOIRA/${{ matrix.file }}"
+          echo "${{ matrix.sha256 }}  build/old.exe" | shasum -a 256 -c -
+          chmod +x build/old.exe
+          git clone -q https://github.com/Nolygon/Noira build/source
+          git -C build/source checkout -q "$NOIRA_COMMIT"
+          cd build/source
+          ../old.exe build compiler/first.na --out ../first.exe
+          ../first.exe build compiler/main.na --out ../noira.exe
+      - run: build/noira.exe test tests.na
+      - run: build/noira.exe test libraries/neural/formats.na
+      - run: build/noira.exe test libraries/neural/curves.na
+      - run: build/noira.exe build main.na --out build/noira-neural.exe
+      - run: build/noira-neural.exe info tests/q8_0.gguf
+      - run: build/noira.exe build compare.na --out build/compare.exe

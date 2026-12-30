@@ -6,20 +6,17 @@
 use formats
 use curves
 
-# Room to work in. `raw` has one row of weights as it is in the file. `packed` and `scales` are what `pack` made.
-record Cpu half_of:[number] raw:bytes packed:bytes scales:[number]
-
-# How many bytes of a table a core takes at a time. They fit into its fastest cache.
-const portion = 32768
+# Room to work in. `packed` and `scales` are what `pack` made.
+record Cpu half_of:[number] packed:bytes scales:[number]
 
 # `widest` is how many numbers the longest row has.
 fn new_cpu(widest: int) -> Cpu
   let blocks = (widest + 31) // 32
-  return Cpu(half_of=halves(), raw=bytes(blocks * 128), packed=bytes(blocks * 32), scales=filled(blocks, 0.0))
+  return Cpu(half_of=halves(), packed=bytes(blocks * 32), scales=filled(blocks, 0.0))
 
-# Each row of the table times `x`, added up: `out[r]` is what row `r` gives. All cores work on it, each with some rows at a time that it
-# copies out of the file itself.
-fn multiply(c: Cpu, t: Table, x: [number], out: [number])
+# Each row of the table times `x`, added up: `out[r]` is what row `r` gives. All cores work on it, and read the weights where they are in
+# the file.
+fn multiply(c: Cpu, file: bytes, t: Table, x: [number], out: [number])
   expect(length(x) == t.columns)
   expect(length(out) == t.rows)
   if t.format == Format.q8_0 or t.format == Format.q4_0
@@ -31,19 +28,30 @@ fn multiply(c: Cpu, t: Table, x: [number], out: [number])
   let columns = t.columns
   let size = t.row_bytes
   let from = t.at
-  let many = max(1, portion // size)
-  let parts = t.rows // many
-  for part in 0..parts at once
-    let raw = bytes(many * size)
-    put_memory(raw, 0, from + part * many * size, many * size)
-    for r in 0..many
-      out[part * many + r] = dot_row(format, raw, r * size, x, packed, scales, half_of, columns)
-  # The rows that are left when they don't fill a portion.
-  let done = parts * many
-  for r in 0..t.rows - done at once
-    let raw = bytes(size)
-    put_memory(raw, 0, from + (done + r) * size, size)
-    out[done + r] = dot_row(format, raw, 0, x, packed, scales, half_of, columns)
+  for r in 0..t.rows at once
+    out[r] = dot_row(format, file, from + r * size, x, packed, scales, half_of, columns)
+
+# Two tables of the same size with the same `x`: `out[r]` is `g * sigmoid(g) * u`, where row `r` of the first table gives `g`, and that of the
+# second gives `u`. Doing all of it together saves sharing the work three times.
+fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out: [number])
+  expect(length(x) == gate.columns and gate.columns == up.columns)
+  expect(length(out) == gate.rows and gate.rows == up.rows)
+  if gate.format == Format.q8_0 or gate.format == Format.q4_0 or up.format == Format.q8_0 or up.format == Format.q4_0
+    pack(c, x)
+  let packed = c.packed
+  let scales = c.scales
+  let half_of = c.half_of
+  let format = gate.format
+  let up_format = up.format
+  let columns = gate.columns
+  let size = gate.row_bytes
+  let up_size = up.row_bytes
+  let from = gate.at
+  let up_from = up.at
+  for r in 0..gate.rows at once
+    let g = dot_row(format, file, from + r * size, x, packed, scales, half_of, columns)
+    let u = dot_row(up_format, file, up_from + r * up_size, x, packed, scales, half_of, columns)
+    out[r] = g / (1.0 + power_of_e(-g)) * u
 
 fn dot_row(format: Format, raw: bytes, at: int, x: [number], packed: bytes, scales: [number], half_of: [number], columns: int) -> number
   match format
@@ -57,10 +65,9 @@ fn dot_row(format: Format, raw: bytes, at: int, x: [number], packed: bytes, scal
       return dot_q4_0(raw, at, packed, scales, half_of, columns // 32)
 
 # One row of a table as numbers.
-fn read_row(c: Cpu, t: Table, row: int, out: [number])
+fn read_row(c: Cpu, file: bytes, t: Table, row: int, out: [number])
   expect(row >= 0 and row < t.rows)
-  put_memory(c.raw, 0, t.at + row * t.row_bytes, t.row_bytes)
-  unpack(t.format, c.raw, t.columns, c.half_of, out)
+  unpack(t.format, file, t.at + row * t.row_bytes, t.columns, c.half_of, out)
 
 # Four sums side by side, because the processor can work on them at the same time.
 fn dot_f32(raw: bytes, at: int, b: [number], count: int) -> number
@@ -160,11 +167,6 @@ fn normalize(x: [number], weights: [number], epsilon: number, out: [number])
   let by = 1.0 / sqrt(number(sum / number64(length(x))) + epsilon)
   for i in 0..length(x)
     out[i] = x[i] * by * weights[i]
-
-# `x * sigmoid(x) * by`, the gate between the two halves of the thinking part of a layer.
-fn gate(x: [number], by: [number])
-  for i in 0..length(x)
-    x[i] = x[i] / (1.0 + power_of_e(-x[i])) * by[i]
 
 # Turns numbers into shares that add up to 1. Larger ones get much more.
 fn shares(x: [number], count: int)

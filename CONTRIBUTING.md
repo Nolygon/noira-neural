@@ -10,7 +10,7 @@ noira build main.na --out build/noira-neural
 ## How it fits together
 
 - `neural.na` has what programs use, and the records `Model` and `Talk`.
-- `mapped.na` opens a file as memory. `gguf.na` reads what is in it and trusts nothing there.
+- `gguf.na` opens a file, reads what is in it and trusts nothing there. The weights stay in the file.
 - `tokens.na` turns text into tokens and back. `letters.txt` says which characters are letters, and which are numbers.
 - `layers.na` is the model itself. It never asks for the format of weights or for the device.
 - `formats.na` has the formats of weights, and `cpu.na` all the math for the processor.

@@ -12,8 +12,8 @@ permissions:
 
 env:
   NOIRA: https://github.com/Nolygon/Noira/releases/download/compiler-v0.3.59
-  # Noira 0.3.194, which has no release yet, so the last release builds it first.
-  NOIRA_COMMIT: 8a6eff6620b088b90693ff3644e3f84a29ae42c73db096a4368158d7e73c323e
+  # Noira 0.3.195, which has no release yet, so the last release builds it first.
+  NOIRA_COMMIT: d02697c0133ebb6d47ebabd6d4f5fed54355013a5c3e83d05b21fcf4b12382ae
 
 defaults:
   run:
@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Build Noira 0.3.194
+      - name: Build Noira 0.3.195
         run: |
           mkdir -p build
           curl -fsSL -o build/old.exe "$NOIRA/${{ matrix.file }}"

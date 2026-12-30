@@ -4,11 +4,9 @@
 # `q8_0` and `q4_0` keep 32 weights together in a block: a scale with 16 bits, and then 32 whole numbers with 8 or 4 bits. A weight is its
 # whole number times the scale. With 4 bits, 8 is taken away first. The first 16 are in the low halves of the bytes, and
 # the others in the high halves.
-use mapped
-
 enum Format f32 f16 q8_0 q4_0
 
-# A table with weights in the file. A row has `columns` weights, and `at` is the address of the first one.
+# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file.
 record Table name="" format=Format.f32 columns=0 rows=0 row_bytes=0 at=0
 
 # The number that GGUF has for a format.
@@ -88,25 +86,25 @@ fn small_bits(n: int) -> int
 fn two_bytes(block: bytes, at: int) -> int
   return get_byte(block, at) + 256 * get_byte(block, at + 1)
 
-# Turns the row in `raw` into numbers.
-fn unpack(format: Format, raw: bytes, count: int, half_of: [number], out: [number])
+# Turns the row that begins at a place into numbers.
+fn unpack(format: Format, raw: bytes, at: int, count: int, half_of: [number], out: [number])
   match format
     Format.f32
       for i in 0..count
-        out[i] = get_number(raw, i * 4)
+        out[i] = get_number(raw, at + i * 4)
     Format.f16
       for i in 0..count
-        out[i] = half_of[two_bytes(raw, i * 2)]
+        out[i] = half_of[two_bytes(raw, at + i * 2)]
     Format.q8_0
       for b in 0..count // 32
-        let scale = half_of[two_bytes(raw, b * 34)]
+        let scale = half_of[two_bytes(raw, at + b * 34)]
         for i in 0..32
-          out[b * 32 + i] = scale * number(bit_xor(get_byte(raw, b * 34 + 2 + i), 128) - 128)
+          out[b * 32 + i] = scale * number(bit_xor(get_byte(raw, at + b * 34 + 2 + i), 128) - 128)
     Format.q4_0
       for b in 0..count // 32
-        let scale = half_of[two_bytes(raw, b * 18)]
+        let scale = half_of[two_bytes(raw, at + b * 18)]
         for i in 0..16
-          let two = get_byte(raw, b * 18 + 2 + i)
+          let two = get_byte(raw, at + b * 18 + 2 + i)
           out[b * 32 + i] = scale * number(bit_and(two, 15) - 8)
           out[b * 32 + 16 + i] = scale * number(shift_right(two, 4) - 8)
 
@@ -135,12 +133,12 @@ fn test_unpack()
   put_byte(raw, 1, 56)
   put_byte(raw, 2, 255)
   put_byte(raw, 33, 128)
-  unpack(Format.q8_0, raw, 32, half_of, out)
+  unpack(Format.q8_0, raw, 0, 32, half_of, out)
   expect(out[0] == -0.5)
   expect(out[1] == 0.0)
   expect(out[31] == -64.0)
   put_byte(raw, 2, 159)
-  unpack(Format.q4_0, raw, 32, half_of, out)
+  unpack(Format.q4_0, raw, 0, 32, half_of, out)
   expect(out[0] == 3.5)
   expect(out[16] == 0.5)
   expect(out[1] == -4.0)

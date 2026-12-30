@@ -2,39 +2,26 @@
 # Then comes a list of tables with their names, sizes and places, and then the tables themselves, which stay in the file.
 #
 # A file comes from somebody else, so every size and place in it is checked before anything uses it.
-use mapped
 use formats
 
-# `at` is where the first item is in `head`, and `kind` what the items are, with the numbers of the format: 4 is a whole number of
+# `at` is where the first item is in the file, and `kind` what the items are, with the numbers of the format: 4 is a whole number of
 # 32 bits, 5 the same with a sign, 6 a number and 8 a text.
 record Series at=0 count=0 kind=0
 
-# `base` is the address of the first byte of the file, `size` how many it has, and `head` a copy of everything in front of the tables.
-record Gguf base=0 size=0 head:bytes at=0 ints:{text: int} numbers:{text: number64} texts:{text: text} series:{text: Series} tables:{text: Table}
+# `file` is the whole file. The system only reads the parts that somebody looks at. `at` is the place that is read next.
+record Gguf file:bytes at=0 ints:{text: int} numbers:{text: number64} texts:{text: text} series:{text: Series} tables:{text: Table}
 
 const largest = 4294967295
 
 fn open_gguf(path: text) -> Gguf or mistake
-  let m = try map_file(path)
-  let g = Gguf(base=m.at, size=m.size)
-  # Nobody knows how long the part in front is, so this begins with a small piece and doubles it until everything is in there.
-  let size = 1048576
-  while true
-    if size > g.size
-      size = g.size
-    g.head = bytes(size)
-    put_memory(g.head, 0, g.base, size)
-    let done = read_head(g) else problem
-      unmap_file(g.base, g.size)
-      fail f"can't use `{path}`: {problem.message}"
-    if done
-      return g
-    if size == g.size
-      unmap_file(g.base, g.size)
-      fail f"can't use `{path}`: it ends too early."
-    size *= 2
+  let g = Gguf(file=try file_bytes(path))
+  let done = read_head(g) else problem
+    fail f"can't use `{path}`: {problem.message}"
+  if not done
+    fail f"can't use `{path}`: it ends too early."
+  return g
 
-# `false` when `head` is too short for it.
+# `false` when the file ends before all of it.
 fn read_head(g: Gguf) -> bool or mistake
   g.at = 0
   g.ints = {}
@@ -44,13 +31,13 @@ fn read_head(g: Gguf) -> bool or mistake
   g.tables = {}
   if not has(g, 24)
     return false
-  if get_int32(g.head, 0) != 1179993927
+  if get_int32(g.file, 0) != 1179993927
     fail "it isn't a GGUF file."
-  let edition = get_int32(g.head, 4)
+  let edition = get_int32(g.file, 4)
   if edition != 2 and edition != 3
     fail f"it has version {edition} of GGUF, and only 2 and 3 work."
-  let tables = long_at(g.head, 8)
-  let facts = long_at(g.head, 16)
+  let tables = long_at(g.file, 8)
+  let facts = long_at(g.file, 16)
   if tables < 0 or tables > 1000000 or facts < 0 or facts > 1000000
     fail "it is damaged."
   g.at = 24
@@ -65,21 +52,21 @@ fn read_head(g: Gguf) -> bool or mistake
     fail "it is damaged."
   let from = (g.at + step - 1) // step * step
   for name, t in g.tables
-    let left = g.size - from - t.at
-    if t.at % step != 0 or t.at > g.size or left < 0 or t.rows > left // t.row_bytes
+    let left = length(g.file) - from - t.at
+    if t.at % step != 0 or t.at > length(g.file) or left < 0 or t.rows > left // t.row_bytes
       fail f"`{name}` isn't in it completely. Is the download finished?"
-    t.at += from + g.base
+    t.at += from
   return true
 
 fn has(g: Gguf, size: int) -> bool
-  return size >= 0 and size <= length(g.head) - g.at
+  return size >= 0 and size <= length(g.file) - g.at
 
 # The place of the next text, or -1 when it isn't in `head`. `g.at` goes behind it.
 fn skip_text(g: Gguf) -> int
   if not has(g, 8)
     return -1
-  let size = long_at(g.head, g.at)
-  if size < 0 or size > length(g.head) or not has(g, 8 + size)
+  let size = long_at(g.file, g.at)
+  if size < 0 or size > length(g.file) or not has(g, 8 + size)
     return -1
   let at = g.at
   g.at += 8 + size
@@ -88,8 +75,8 @@ fn skip_text(g: Gguf) -> int
 # The text that begins at a place from `skip_text`.
 fn text_at(g: Gguf, at: int) -> text
   let letters: [int] = []
-  for i in at + 8..at + 8 + long_at(g.head, at)
-    push(letters, get_byte(g.head, i))
+  for i in at + 8..at + 8 + long_at(g.file, at)
+    push(letters, get_byte(g.file, i))
   return from_bytes(letters)
 
 # How many bytes a value takes, or 0 for those without a fixed size.
@@ -107,10 +94,10 @@ fn size_of(kind: int) -> int
 fn whole_at(g: Gguf, at: int, kind: int) -> int
   let size = size_of(kind)
   if size == 8
-    return long_at(g.head, at)
+    return long_at(g.file, at)
   let n = 0
   for i in 0..size
-    n += shift_left(get_byte(g.head, at + i), 8 * i)
+    n += shift_left(get_byte(g.file, at + i), 8 * i)
   let half = shift_left(1, 8 * size - 1)
   if (kind == 1 or kind == 3 or kind == 5) and n >= half
     n -= 2 * half
@@ -121,7 +108,7 @@ fn read_fact(g: Gguf) -> bool or mistake
   if name_at < 0 or not has(g, 4)
     return false
   let name = text_at(g, name_at)
-  let kind = get_int32(g.head, g.at)
+  let kind = get_int32(g.file, g.at)
   g.at += 4
   if kind == 8
     let at = skip_text(g)
@@ -132,7 +119,7 @@ fn read_fact(g: Gguf) -> bool or mistake
   if kind == 9
     if not has(g, 12)
       return false
-    let s = Series(kind=get_int32(g.head, g.at), count=long_at(g.head, g.at + 4), at=g.at + 12)
+    let s = Series(kind=get_int32(g.file, g.at), count=long_at(g.file, g.at + 4), at=g.at + 12)
     g.at += 12
     if s.count < 0 or s.count > largest
       fail "it is damaged."
@@ -154,9 +141,9 @@ fn read_fact(g: Gguf) -> bool or mistake
   if not has(g, size)
     return false
   if kind == 6
-    g.numbers[name] = number64(get_number(g.head, g.at))
+    g.numbers[name] = number64(get_number(g.file, g.at))
   else if kind == 12
-    g.numbers[name] = get_number64(g.head, g.at)
+    g.numbers[name] = get_number64(g.file, g.at)
   else
     g.ints[name] = whole_at(g, g.at, kind)
   g.at += size
@@ -167,7 +154,7 @@ fn read_table(g: Gguf) -> bool or mistake
   if name_at < 0 or not has(g, 4)
     return false
   let name = text_at(g, name_at)
-  let count = get_int32(g.head, g.at)
+  let count = get_int32(g.file, g.at)
   g.at += 4
   if count < 1 or count > 4
     fail f"`{name}` is damaged."
@@ -175,14 +162,14 @@ fn read_table(g: Gguf) -> bool or mistake
     return false
   let sizes = [1, 1, 1, 1]
   for i in 0..count
-    sizes[i] = long_at(g.head, g.at + i * 8)
+    sizes[i] = long_at(g.file, g.at + i * 8)
     if sizes[i] < 1 or sizes[i] > 2147483647
       fail f"`{name}` is damaged."
   if sizes[2] != 1 or sizes[3] != 1
     fail f"`{name}` has more than two directions, which doesn't work yet."
   g.at += count * 8
-  let kind = get_int32(g.head, g.at)
-  let at = long_at(g.head, g.at + 4)
+  let kind = get_int32(g.file, g.at)
+  let at = long_at(g.file, g.at + 4)
   g.at += 12
   if at < 0
     fail f"`{name}` is damaged."
@@ -204,7 +191,7 @@ fn texts_of(g: Gguf, name: text) -> [text] or mistake
   let at = s.at
   for i in 0..s.count
     push(out, text_at(g, at))
-    at += 8 + long_at(g.head, at)
+    at += 8 + long_at(g.file, at)
   return out
 
 fn ints_of(g: Gguf, name: text) -> [int] or mistake
@@ -217,3 +204,7 @@ fn ints_of(g: Gguf, name: text) -> [int] or mistake
   for i in 0..s.count
     push(out, whole_at(g, s.at + i * size_of(s.kind), s.kind))
   return out
+
+# The 64 bits at a place, with the lowest byte first.
+fn long_at(block: bytes, at: int) -> int
+  return bit_or(bit_and(get_int32(block, at), 4294967295), shift_left(get_int32(block, at + 4), 32))

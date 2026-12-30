@@ -67,7 +67,6 @@ fn test_same_bits()
       put_number(block, 0, score)
       sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
     push(sums, sum)
-    neural.close_model(model)
   expect(sums == [173272341, 242474306, 235721351, 572215461])
 
 # A second question goes on after the first, and all pieces together are what the tokens say.
@@ -123,7 +122,7 @@ fn cut_file(from: text, size: int, to: text) or mistake
   try write_file(to, slice(all, 0, size))
 
 fn test_bad_files()
-  expect(why_not("tests/none.gguf") == "can't open `tests/none.gguf`, because it isn't there.")
+  expect(why_not("tests/none.gguf") == "can't read `tests/none.gguf`, because it isn't there.")
   expect(why_not("tests/text.txt") == "can't use `tests/text.txt`: it isn't a GGUF file.")
   let path = "build/short.gguf"
   try create_folder("build")

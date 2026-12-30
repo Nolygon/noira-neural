@@ -1,12 +1,12 @@
 # noira-neural
 
-Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 150 KB and needs nothing else.
+Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 170 KB and needs nothing else.
 
 **Status:** the first version. It works, and it is checked against llama.cpp, but it is slower than llama.cpp. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.194 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.195 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -67,12 +67,12 @@ Tokens written in a second, on a cloud computer with a Xeon at 2.1 GHz. llama.cp
 
 | Model | noira-neural, 1 core | llama.cpp, 1 core | noira-neural, 4 cores | llama.cpp, 4 cores | Memory, noira-neural | Memory, llama.cpp |
 |---|---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 22 | 51 | 56 | 132 | 242 MB | 208 MB |
-| Qwen2.5 0.5B, 8 bits | 7.0 | 13 | 20 | 33 | 607 MB | 721 MB |
-| Qwen2.5 0.5B, 4 bits | 8.1 | 18 | 18 | 45 | 433 MB | 677 MB |
-| Qwen2.5 0.5B, 16 bits | 1.3 | 11 | 3.4 | 26 | 1,046 MB | 1,284 MB |
+| SmolLM2 135M, 8 bits | 37 | 48 | 57 | 103 | 237 MB | 208 MB |
+| Qwen2.5 0.5B, 8 bits | 13 | 13 | 25 | 35 | 592 MB | 721 MB |
+| Qwen2.5 0.5B, 4 bits | 12 | 19 | 23 | 44 | 421 MB | 677 MB |
+| Qwen2.5 0.5B, 16 bits | 1.6 | 10 | 3.9 | 28 | 1,033 MB | 1,284 MB |
 
-llama.cpp reads a question much faster still, because it works on many tokens together. Here, reading a token takes nearly as long as writing one. The memory includes the part of the file that was used, and room for 2,048 tokens.
+llama.cpp reads a question much faster still, because it works on many tokens together. Here, reading a token takes over half as long as writing one. The memory includes the part of the file that was used, and room for 2,048 tokens.
 
 ## License
 

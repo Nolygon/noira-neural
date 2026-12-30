@@ -57,7 +57,7 @@ Next come several cores and faster 8-bit math, which need new parts in Noira, th
 ## Is it right?
 
 - **Tokens** are the same as those of llama.cpp for 217,000 tokens of documents, mixed languages, emoji and random characters.
-- **Scores:** for one token with 8-bit or 4-bit weights, the tiny models in `tests` get the scores of llama.cpp to within 0.001%. Over longer texts, rounding makes the two drift apart. With 8 and 4 bits, that was 1 to 4% for Qwen2.5. Both are equally far from what the 16-bit model says, and with 16 bits they are within 0.1% of each other.
+- **Scores:** for one token with 8-bit or 4-bit weights, the tiny models in `tests` get the scores of llama.cpp to within 0.001%. Over longer texts, rounding makes the two drift apart. With 8 and 4 bits, that was 1 to 5% for Qwen2.5. Both are about equally far from what the 16-bit model says, and with 16 bits they are within 0.1% of each other.
 - **Answers** that always take the best token can therefore take another turn than those of llama.cpp when two words are about equally good.
 - **The same everywhere:** Noira rounds the same way on every system and processor, so the same model, text and seed are meant to give the same answer. A test compares the bits.
 

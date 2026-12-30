@@ -43,7 +43,9 @@ jobs:
         run: |
           mkdir -p build
           curl -fsSL -o build/old.exe "$NOIRA/${{ matrix.file }}"
-          echo "${{ matrix.sha256 }}  build/old.exe" | shasum -a 256 -c -
+          # Windows has only the first of these, and Macs only the second.
+          sum="sha256sum"; command -v sha256sum > /dev/null || sum="shasum -a 256"
+          echo "${{ matrix.sha256 }}  build/old.exe" | $sum -c -
           chmod +x build/old.exe
           git clone -q https://github.com/Nolygon/Noira build/source
           git -C build/source checkout -q "$NOIRA_COMMIT"

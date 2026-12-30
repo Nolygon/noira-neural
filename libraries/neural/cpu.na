@@ -3,63 +3,97 @@
 #
 # Weights with 8 or 4 bits are multiplied as whole numbers. For that, `pack` turns the numbers of a layer into whole numbers with 8 bits
 # first, in blocks of 32 with a scale for each. The sum of a block is exact, so the results are the same on every processor.
-use mapped
 use formats
 use curves
 
-# Room to work in. `raw` has one row of weights as it is in the file, and `row` the same as numbers. `packed` and `scales` are what
-# `pack` made.
-record Cpu half_of:[number] raw:bytes row:[number] packed:bytes scales:[number]
+# Room to work in. `raw` has one row of weights as it is in the file. `packed` and `scales` are what `pack` made.
+record Cpu half_of:[number] raw:bytes packed:bytes scales:[number]
+
+# How many bytes of a table a core takes at a time. They fit into its fastest cache.
+const portion = 32768
 
 # `widest` is how many numbers the longest row has.
 fn new_cpu(widest: int) -> Cpu
   let blocks = (widest + 31) // 32
-  return Cpu(half_of=halves(), raw=bytes(blocks * 128), row=filled(blocks * 32, 0.0), packed=bytes(blocks * 32), scales=filled(blocks, 0.0))
+  return Cpu(half_of=halves(), raw=bytes(blocks * 128), packed=bytes(blocks * 32), scales=filled(blocks, 0.0))
 
-# Each row of the table times `x`, added up: `out[r]` is what row `r` gives.
+# Each row of the table times `x`, added up: `out[r]` is what row `r` gives. All cores work on it, each with some rows at a time that it
+# copies out of the file itself.
 fn multiply(c: Cpu, t: Table, x: [number], out: [number])
   expect(length(x) == t.columns)
   expect(length(out) == t.rows)
-  match t.format
+  if t.format == Format.q8_0 or t.format == Format.q4_0
+    pack(c, x)
+  let packed = c.packed
+  let scales = c.scales
+  let half_of = c.half_of
+  let format = t.format
+  let columns = t.columns
+  let size = t.row_bytes
+  let from = t.at
+  let many = max(1, portion // size)
+  let parts = t.rows // many
+  for part in 0..parts at once
+    let raw = bytes(many * size)
+    put_memory(raw, 0, from + part * many * size, many * size)
+    for r in 0..many
+      out[part * many + r] = dot_row(format, raw, r * size, x, packed, scales, half_of, columns)
+  # The rows that are left when they don't fill a portion.
+  let done = parts * many
+  for r in 0..t.rows - done at once
+    let raw = bytes(size)
+    put_memory(raw, 0, from + (done + r) * size, size)
+    out[done + r] = dot_row(format, raw, 0, x, packed, scales, half_of, columns)
+
+fn dot_row(format: Format, raw: bytes, at: int, x: [number], packed: bytes, scales: [number], half_of: [number], columns: int) -> number
+  match format
     Format.f32
-      for r in 0..t.rows
-        copy_numbers(c.row, t.at + r * t.row_bytes, t.columns)
-        out[r] = dot(c.row, x, t.columns)
+      return dot_f32(raw, at, x, columns)
     Format.f16
-      for r in 0..t.rows
-        read_row(c, t, r, c.row)
-        out[r] = dot(c.row, x, t.columns)
+      return dot_f16(raw, at, x, columns, half_of)
     Format.q8_0
-      pack(c, x)
-      for r in 0..t.rows
-        copy_bytes(c.raw, t.at + r * t.row_bytes, t.row_bytes)
-        out[r] = dot_q8_0(c.raw, c.packed, c.scales, c.half_of, t.columns // 32)
+      return dot_q8_0(raw, at, packed, scales, half_of, columns // 32)
     Format.q4_0
-      pack(c, x)
-      for r in 0..t.rows
-        copy_bytes(c.raw, t.at + r * t.row_bytes, t.row_bytes)
-        out[r] = dot_q4_0(c.raw, c.packed, c.scales, c.half_of, t.columns // 32)
+      return dot_q4_0(raw, at, packed, scales, half_of, columns // 32)
 
 # One row of a table as numbers.
 fn read_row(c: Cpu, t: Table, row: int, out: [number])
   expect(row >= 0 and row < t.rows)
-  copy_bytes(c.raw, t.at + row * t.row_bytes, t.row_bytes)
+  put_memory(c.raw, 0, t.at + row * t.row_bytes, t.row_bytes)
   unpack(t.format, c.raw, t.columns, c.half_of, out)
 
 # Four sums side by side, because the processor can work on them at the same time.
-fn dot(a: [number], b: [number], count: int) -> number
+fn dot_f32(raw: bytes, at: int, b: [number], count: int) -> number
   let s0 = 0.0
   let s1 = 0.0
   let s2 = 0.0
   let s3 = 0.0
   let fours = count // 4
   for i in 0..fours
-    s0 += a[i * 4] * b[i * 4]
-    s1 += a[i * 4 + 1] * b[i * 4 + 1]
-    s2 += a[i * 4 + 2] * b[i * 4 + 2]
-    s3 += a[i * 4 + 3] * b[i * 4 + 3]
+    let from = at + i * 16
+    s0 += get_number(raw, from) * b[i * 4]
+    s1 += get_number(raw, from + 4) * b[i * 4 + 1]
+    s2 += get_number(raw, from + 8) * b[i * 4 + 2]
+    s3 += get_number(raw, from + 12) * b[i * 4 + 3]
   for i in fours * 4..count
-    s0 += a[i] * b[i]
+    s0 += get_number(raw, at + i * 4) * b[i]
+  return s0 + s1 + (s2 + s3)
+
+# The same for weights with 16 bits.
+fn dot_f16(raw: bytes, at: int, b: [number], count: int, half_of: [number]) -> number
+  let s0 = 0.0
+  let s1 = 0.0
+  let s2 = 0.0
+  let s3 = 0.0
+  let fours = count // 4
+  for i in 0..fours
+    let from = at + i * 8
+    s0 += half_of[two_bytes(raw, from)] * b[i * 4]
+    s1 += half_of[two_bytes(raw, from + 2)] * b[i * 4 + 1]
+    s2 += half_of[two_bytes(raw, from + 4)] * b[i * 4 + 2]
+    s3 += half_of[two_bytes(raw, from + 6)] * b[i * 4 + 3]
+  for i in fours * 4..count
+    s0 += half_of[two_bytes(raw, at + i * 2)] * b[i]
   return s0 + s1 + (s2 + s3)
 
 # Turns `x` into whole numbers from -127 to 127. The largest of each 32 becomes 127 or -127. This rounds in the same way as llama.cpp, which keeps
@@ -85,10 +119,10 @@ fn round_whole(x: number) -> int
     n += 1
   return n
 
-fn dot_q8_0(raw: bytes, packed: bytes, scales: [number], half_of: [number], blocks: int) -> number
+fn dot_q8_0(raw: bytes, from: int, packed: bytes, scales: [number], half_of: [number], blocks: int) -> number
   let total = 0.0
   for b in 0..blocks
-    let at = b * 34
+    let at = from + b * 34
     total += number(block_q8_0(raw, at + 2, packed, b * 32)) * (half_of[two_bytes(raw, at)] * scales[b])
   return total
 
@@ -99,10 +133,10 @@ fn block_q8_0(raw: bytes, at: int, packed: bytes, from: int) -> int
     sum += (bit_xor(get_byte(raw, at + i), 128) - 128) * (bit_xor(get_byte(packed, from + i), 128) - 128)
   return sum
 
-fn dot_q4_0(raw: bytes, packed: bytes, scales: [number], half_of: [number], blocks: int) -> number
+fn dot_q4_0(raw: bytes, from: int, packed: bytes, scales: [number], half_of: [number], blocks: int) -> number
   let total = 0.0
   for b in 0..blocks
-    let at = b * 18
+    let at = from + b * 18
     total += number(block_q4_0(raw, at + 2, packed, b * 32)) * (half_of[two_bytes(raw, at)] * scales[b])
   return total
 

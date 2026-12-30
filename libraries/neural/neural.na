@@ -13,7 +13,7 @@ use tokens
 use layers
 use pick
 
-const version = "0.0.2"
+const version = "0.0.3"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 smollm

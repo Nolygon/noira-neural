@@ -23,7 +23,7 @@ fn open_gguf(path: text) -> Gguf or mistake
     if size > g.size
       size = g.size
     g.head = bytes(size)
-    copy_bytes(g.head, g.base, size)
+    put_memory(g.head, 0, g.base, size)
     let done = read_head(g) else problem
       unmap_file(g.base, g.size)
       fail f"can't use `{path}`: {problem.message}"

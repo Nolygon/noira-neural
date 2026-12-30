@@ -2,11 +2,11 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 150 KB and needs nothing else.
 
-**Status:** the first version. It works, and it is checked against llama.cpp, but it uses one processor core and is slower than llama.cpp. Names can still change.
+**Status:** the first version. It works, and it is checked against llama.cpp, but it is slower than llama.cpp. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.191 or later, which has no release yet, so [build it yourself](https://github.com/Nolygon/Noira#readme):
+Build the program with Noira 0.3.194 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -48,11 +48,11 @@ fn main()
 | Models | The kinds `llama` and `qwen2`. Tried with Qwen2.5 0.5B and SmolLM2 135M |
 | Weights | 32 and 16 bits, and 8 and 4 bits as `Q8_0` and `Q4_0` |
 | Tokens | The ways of Qwen 2 and SmolLM. Other models with these kinds, such as Llama 3, cut text differently and are refused for now |
-| Devices | The processor, one core |
+| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere |
 
 A file that it can't use gets a message that says why.
 
-Next come several cores and faster 8-bit math, which need new parts in Noira, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
+Next come faster math, which needs new parts in Noira, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
 
 ## Is it right?
 
@@ -65,14 +65,14 @@ Next come several cores and faster 8-bit math, which need new parts in Noira, th
 
 Tokens written in a second, on a cloud computer with a Xeon at 2.1 GHz. llama.cpp was built for AVX2, like most PCs have.
 
-| Model | noira-neural, 1 core | llama.cpp, 1 core | llama.cpp, 4 cores | Memory, noira-neural | Memory, llama.cpp |
-|---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 21 | 43 | 110 | 242 MB | 208 MB |
-| Qwen2.5 0.5B, 8 bits | 5.3 | 13 | 35 | 604 MB | 721 MB |
-| Qwen2.5 0.5B, 4 bits | 6.4 | 19 | 45 | 433 MB | 677 MB |
-| Qwen2.5 0.5B, 16 bits | 1.2 | 11 | 24 | 1,045 MB | 1,284 MB |
+| Model | noira-neural, 1 core | llama.cpp, 1 core | noira-neural, 4 cores | llama.cpp, 4 cores | Memory, noira-neural | Memory, llama.cpp |
+|---|---|---|---|---|---|---|
+| SmolLM2 135M, 8 bits | 22 | 51 | 56 | 132 | 242 MB | 208 MB |
+| Qwen2.5 0.5B, 8 bits | 7.0 | 13 | 20 | 33 | 607 MB | 721 MB |
+| Qwen2.5 0.5B, 4 bits | 8.1 | 18 | 18 | 45 | 433 MB | 677 MB |
+| Qwen2.5 0.5B, 16 bits | 1.3 | 11 | 3.4 | 26 | 1,046 MB | 1,284 MB |
 
-llama.cpp reads a question much faster still, because it works on many tokens together. Here, reading takes about as long as writing. The memory includes the part of the file that was used, and room for 2,048 tokens.
+llama.cpp reads a question much faster still, because it works on many tokens together. Here, reading a token takes nearly as long as writing one. The memory includes the part of the file that was used, and room for 2,048 tokens.
 
 ## License
 

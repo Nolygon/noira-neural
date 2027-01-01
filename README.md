@@ -2,11 +2,11 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 350 KB and needs nothing else.
 
-**Status:** the first version. It works and is checked against llama.cpp. With `Q8_0` and `Q4_0` it is faster than llama.cpp built for AVX2. With 16 bits it reads questions more slowly, and `Q4_K_M` is new and still slow. Names can still change.
+**Status:** the first version. It works and is checked against llama.cpp. With `Q8_0` and `Q4_0` it is faster than llama.cpp built for AVX2. With `Q4_K_M` it writes about as fast, and reads questions about 10% more slowly. With 16 bits it reads them much more slowly. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.211 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.213 or later. It has no release yet, so [build it yourself](https://github.com/Nolygon/Noira#readme) from `main`:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -68,15 +68,15 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 | Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
 |---|---|---|---|---|---|
 | SmolLM2 135M, 8 bits | 86 / 57 | 227 / 187 | 380 / 313 | 1,186 / 1,134 | 244 / 216 |
-| Qwen2.5 0.5B, 8 bits | 25 / 18 | 75 / 50 | 133 / 103 | 445 / 387 | 610 / 740 |
-| Qwen2.5 0.5B, 4 bits | 29 / 25 | 91 / 63 | 186 / 108 | 596 / 405 | 438 / 697 |
+| Qwen2.5 0.5B, 8 bits | 27 / 17 | 77 / 45 | 125 / 98 | 414 / 378 | 613 / 739 |
+| Qwen2.5 0.5B, 4 bits | 31 / 24 | 96 / 54 | 177 / 104 | 565 / 387 | 441 / 696 |
 | Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
 | Granite 4.0 H 350M, 8 bits | 32 / 24 | 90 / 64 | 150 / 120 | 536 / 454 | 423 / 441 |
-| Qwen2.5 1.5B, Q4_K_M | 4 / 9 | 14 / 26 | 31 / 37 | 96 / 131 | 1,275 / 1,789 |
+| Qwen2.5 1.5B, Q4_K_M | 9.6 / 10.2 | 27 / 28 | 33 / 37 | 118 / 135 | 1,286 / 1,789 |
 
 Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
 
-The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text, and for Q4_K_M 140. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
+The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text, and for Q4_K_M 140. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.5%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
 These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself what that saves, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
 

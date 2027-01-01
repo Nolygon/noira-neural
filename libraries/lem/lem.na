@@ -34,7 +34,7 @@ use kernels
 use small
 use practice
 
-const version = "0.0.17"
+const version = "0.0.20"
 
 # `numbers` has them row after row, so the last size counts fastest. A tensor without sizes is a single number.
 record Tensor numbers:[number] sizes:[int]
@@ -492,17 +492,22 @@ fn stop(why: text)
 #   lem.close_card(card)
 #
 # On a card of Nvidia, LEM multiplies very large tables with cuBLAS, if it finds it: in the folder that the environment says in LEM_CUBLAS, where the
-# system looks for libraries, or in the folder of CUDA. LEM_CUBLAS=off turns that off.
+# system looks for libraries, or in the folder of CUDA. LEM_CUBLAS=off turns that off. `card.cublas` says whether it's
+# ready, and `card.large` how often it was used.
 #
 # Cards may round in their own way, so the last digits can differ from `dot`.
 
 # An open card. `name` is what its maker calls it, and the rest is for LEM. The card owns its lists, kernels and jobs. A program knows them by their
-# places in here, which stay the same until they are dropped.
+# places in here, which stay the same until they are dropped. What begins with `vk` are the addresses of Vulkan's functions.
 record Card
   name="" instance=0 device=0 queue=0 family=0 own_memory=0 shared_memory=0 pool=0 commands=0 most_groups=0 most_shared=0 most_in_group=0 waits=0
   way=-1 dot_kernels=-1 small_kernels=-1 physical=0 vendor=0 can_share=false asked_cuda=false cuda:Cuda
-  large=0 share_from=8000000 cublas_from=6000000000
+  large=0 cublas="not needed yet" share_from=8000000 cublas_from=6000000000
   lists:[CardList] kernels:[Kernel] jobs:[Job] dots:[Dot]
+  vk_instance=0 vk_cards=0 vk_count_cards=0 vk_about=0 vk_families=0 vk_device=0 vk_queue=0 vk_buffer=0 vk_needs=0 vk_memories=0 vk_memory=0 vk_put=0
+  vk_map=0 vk_module=0 vk_set_layout=0 vk_layout=0 vk_pipeline=0 vk_pool=0 vk_sets=0 vk_write=0 vk_command_pool=0 vk_commands=0 vk_begin=0 vk_use=0
+  vk_use_sets=0 vk_start=0 vk_copy=0 vk_barrier=0 vk_end=0 vk_submit=0 vk_wait=0 vk_drop_buffer=0 vk_drop_memory=0 vk_drop_pool=0 vk_drop_set_layout=0
+  vk_drop_layout=0 vk_drop_pipeline=0 vk_drop_module=0 vk_drop_commands=0 vk_drop_device=0 vk_function=0 vk_drop_instance=0
 
 # A list on the card, with `size` bytes. `place` is where the processor sees it, or 0 when it can't. `read` and `changed` say after which
 # wait a job last did that.
@@ -592,7 +597,7 @@ fn up_to(n: int, by: int) -> int
 fn card_table(card: Card, rows: int, columns: int) -> CardTable or mistake
   if rows < 1 or columns < 1
     stop(f"a table on the card can't have {rows} rows and {columns} columns")
-  let list = try memory_of(card, up_to(rows, 16) * up_to(columns, 16) * 4, false)
+  let list = try table_memory(card, up_to(rows, 16) * up_to(columns, 16) * 4)
   return CardTable(list=list, rows=rows, columns=columns)
 
 fn to_card(card: Card, t: Tensor) -> CardTable or mistake

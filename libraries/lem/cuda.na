@@ -91,22 +91,26 @@ fn open_cublas() -> int
           return found
   return 0
 
-# Gets CUDA and cuBLAS ready, once. `c.cuda` stays empty when they can't be used.
+# Gets CUDA and cuBLAS ready, once. `c.cuda` stays empty when they can't be used, and `c.cublas` says why.
 fn start_cuda(c: Card)
   if c.asked_cuda
     return
   c.asked_cuda = true
   if not c.can_share
+    c.cublas = "not used, because this card isn't from Nvidia, its driver can't share memory, or LEM_CUBLAS is off"
     return
   let system = "libcuda.so.1"
   if platform() == "windows"
     system = "nvcuda.dll"
   let driver = open_library(system)
   if driver == 0
+    c.cublas = f"not used, because {system} isn't there"
     return
   let blas = open_cublas()
   if blas == 0
+    c.cublas = "not found"
     return
+  c.cublas = "found, but it or the driver of the card doesn't work as LEM needs it"
   let u = Cuda()
   u.reserve = find_in(driver, "cuMemAddressReserve")
   u.create = find_in(driver, "cuMemCreate")
@@ -138,6 +142,7 @@ fn start_cuda(c: Card)
     cu_with_int(u.leave, u.device)
     return
   u.blas = get64(out, 0)
+  c.cublas = "ready"
   c.cuda = u
 
 # The number that CUDA has for the card that Vulkan uses, or -1. With several cards, both give each one the same 16 bytes.
@@ -151,7 +156,7 @@ fn same_card(c: Card, driver: int) -> int
   let ours = bytes(64)
   if many > 1
     let about = find_in(driver, "cuDeviceGetUuid_v2")
-    let more = vk_function(c.instance, "vkGetPhysicalDeviceProperties2")
+    let more = vk_function(c.vk_function, c.instance, "vkGetPhysicalDeviceProperties2")
     if about == 0 or more == 0
       return -1
     put_int32(ours, 0, 1000071004)

@@ -1,53 +1,52 @@
 # The graphics card, through Vulkan. `lem.na` has the records `Card`, `CardList`, `Kernel` and `Job`, and says what they are for.
 #
 # Vulkan takes most things as blocks of bytes with a kind in front, which the system calls `sType`. The numbers here are those from `vulkan_core.h`.
-# A program that calls nothing in here runs on computers without Vulkan too.
 use lem
 use cuda
 
-library "vulkan-1.dll", "libvulkan.so.1", "libvulkan.1.dylib"
-  fn vk_instance(info: bytes, no: int, out: bytes) -> int32 = "vkCreateInstance"
-  fn vk_cards(instance: int, count: bytes, out: bytes) -> int32 = "vkEnumeratePhysicalDevices"
-  fn vk_count_cards(instance: int, count: bytes, no: int) -> int32 = "vkEnumeratePhysicalDevices"
-  fn vk_about(card: int, out: bytes) = "vkGetPhysicalDeviceProperties"
-  fn vk_families(card: int, count: bytes, out: bytes) = "vkGetPhysicalDeviceQueueFamilyProperties"
-  fn vk_device(card: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreateDevice"
-  fn vk_queue(device: int, family: int32, which: int32, out: bytes) = "vkGetDeviceQueue"
-  fn vk_buffer(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreateBuffer"
-  fn vk_needs(device: int, buffer: int, out: bytes) = "vkGetBufferMemoryRequirements"
-  fn vk_memories(card: int, out: bytes) = "vkGetPhysicalDeviceMemoryProperties"
-  fn vk_memory(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkAllocateMemory"
-  fn vk_put(device: int, buffer: int, memory: int, at: int) -> int32 = "vkBindBufferMemory"
-  fn vk_map(device: int, memory: int, at: int, size: int, how: int32, out: bytes) -> int32 = "vkMapMemory"
-  fn vk_module(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreateShaderModule"
-  fn vk_set_layout(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreateDescriptorSetLayout"
-  fn vk_layout(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreatePipelineLayout"
-  fn vk_pipeline(device: int, cache: int, count: int32, info: bytes, no: int, out: bytes) -> int32 = "vkCreateComputePipelines"
-  fn vk_pool(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreateDescriptorPool"
-  fn vk_sets(device: int, info: bytes, out: bytes) -> int32 = "vkAllocateDescriptorSets"
-  fn vk_write(device: int, count: int32, writes: bytes, copies: int32, no: int) = "vkUpdateDescriptorSets"
-  fn vk_command_pool(device: int, info: bytes, no: int, out: bytes) -> int32 = "vkCreateCommandPool"
-  fn vk_commands(device: int, info: bytes, out: bytes) -> int32 = "vkAllocateCommandBuffers"
-  fn vk_begin(commands: int, info: bytes) -> int32 = "vkBeginCommandBuffer"
-  fn vk_use(commands: int, kind: int32, pipeline: int) = "vkCmdBindPipeline"
-  fn vk_use_sets(commands: int, kind: int32, layout: int, first: int32, count: int32, sets: bytes, more: int32, no: int) = "vkCmdBindDescriptorSets"
-  fn vk_start(commands: int, x: int32, y: int32, z: int32) = "vkCmdDispatch"
-  fn vk_copy(commands: int, from: int, to: int, count: int32, parts: bytes) = "vkCmdCopyBuffer"
-  fn vk_barrier(commands: int, before: int32, after: int32, how: int32, count: int32, all: bytes, buffers: int32, no: int, pictures: int32, no_more: int) = "vkCmdPipelineBarrier"
-  fn vk_end(commands: int) -> int32 = "vkEndCommandBuffer"
-  fn vk_submit(queue: int, count: int32, info: bytes, fence: int) -> int32 = "vkQueueSubmit"
-  fn vk_wait(queue: int) -> int32 = "vkQueueWaitIdle"
-  fn vk_drop_buffer(device: int, buffer: int, no: int) = "vkDestroyBuffer"
-  fn vk_drop_memory(device: int, memory: int, no: int) = "vkFreeMemory"
-  fn vk_drop_pool(device: int, pool: int, no: int) = "vkDestroyDescriptorPool"
-  fn vk_drop_set_layout(device: int, layout: int, no: int) = "vkDestroyDescriptorSetLayout"
-  fn vk_drop_layout(device: int, layout: int, no: int) = "vkDestroyPipelineLayout"
-  fn vk_drop_pipeline(device: int, pipeline: int, no: int) = "vkDestroyPipeline"
-  fn vk_drop_module(device: int, module: int, no: int) = "vkDestroyShaderModule"
-  fn vk_drop_commands(device: int, pool: int, no: int) = "vkDestroyCommandPool"
-  fn vk_drop_device(device: int, no: int) = "vkDestroyDevice"
-  fn vk_function(instance: int, name: text) -> int = "vkGetInstanceProcAddr"
-  fn vk_drop_instance(instance: int, no: int) = "vkDestroyInstance"
+library
+  fn vk_instance(where: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_cards(where: int, instance: int, count: bytes, out: bytes) -> int32 = where
+  fn vk_count_cards(where: int, instance: int, count: bytes, no: int) -> int32 = where
+  fn vk_about(where: int, card: int, out: bytes) = where
+  fn vk_families(where: int, card: int, count: bytes, out: bytes) = where
+  fn vk_device(where: int, card: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_queue(where: int, device: int, family: int32, which: int32, out: bytes) = where
+  fn vk_buffer(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_needs(where: int, device: int, buffer: int, out: bytes) = where
+  fn vk_memories(where: int, card: int, out: bytes) = where
+  fn vk_memory(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_put(where: int, device: int, buffer: int, memory: int, at: int) -> int32 = where
+  fn vk_map(where: int, device: int, memory: int, at: int, size: int, how: int32, out: bytes) -> int32 = where
+  fn vk_module(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_set_layout(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_layout(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_pipeline(where: int, device: int, cache: int, count: int32, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_pool(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_sets(where: int, device: int, info: bytes, out: bytes) -> int32 = where
+  fn vk_write(where: int, device: int, count: int32, writes: bytes, copies: int32, no: int) = where
+  fn vk_command_pool(where: int, device: int, info: bytes, no: int, out: bytes) -> int32 = where
+  fn vk_commands(where: int, device: int, info: bytes, out: bytes) -> int32 = where
+  fn vk_begin(where: int, commands: int, info: bytes) -> int32 = where
+  fn vk_use(where: int, commands: int, kind: int32, pipeline: int) = where
+  fn vk_use_sets(where: int, commands: int, kind: int32, layout: int, first: int32, count: int32, sets: bytes, more: int32, no: int) = where
+  fn vk_start(where: int, commands: int, x: int32, y: int32, z: int32) = where
+  fn vk_copy(where: int, commands: int, from: int, to: int, count: int32, parts: bytes) = where
+  fn vk_barrier(where: int, commands: int, before: int32, after: int32, how: int32, count: int32, all: bytes, buffers: int32, no: int, pictures: int32, no_more: int) = where
+  fn vk_end(where: int, commands: int) -> int32 = where
+  fn vk_submit(where: int, queue: int, count: int32, info: bytes, fence: int) -> int32 = where
+  fn vk_wait(where: int, queue: int) -> int32 = where
+  fn vk_drop_buffer(where: int, device: int, buffer: int, no: int) = where
+  fn vk_drop_memory(where: int, device: int, memory: int, no: int) = where
+  fn vk_drop_pool(where: int, device: int, pool: int, no: int) = where
+  fn vk_drop_set_layout(where: int, device: int, layout: int, no: int) = where
+  fn vk_drop_layout(where: int, device: int, layout: int, no: int) = where
+  fn vk_drop_pipeline(where: int, device: int, pipeline: int, no: int) = where
+  fn vk_drop_module(where: int, device: int, module: int, no: int) = where
+  fn vk_drop_commands(where: int, device: int, pool: int, no: int) = where
+  fn vk_drop_device(where: int, device: int, no: int) = where
+  fn vk_function(where: int, instance: int, name: text) -> int = where
+  fn vk_drop_instance(where: int, instance: int, no: int) = where
 
 library "ucrtbase.dll", "libc.so.6", "libSystem.B.dylib"
   fn c_copy_in(to: int, from: [number], size: int) -> int = "memmove"
@@ -55,6 +54,68 @@ library "ucrtbase.dll", "libc.so.6", "libSystem.B.dylib"
   fn c_copy_out(to: [number], from: int, size: int) -> int = "memmove"
   # Copies nothing, and gives back where the block is.
   fn c_place(to: bytes, from: bytes, size: int) -> int = "memmove"
+
+# Finds Vulkan and its functions while the program runs, so that it also starts on computers without.
+fn find_vulkan(c: Card) or mistake
+  let names = ["libvulkan.so.1"]
+  if platform() == "windows"
+    names = ["vulkan-1.dll"]
+  if platform() == "mac"
+    names = ["libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib"]
+  let library = 0
+  for name in names
+    if library == 0
+      library = open_library(name)
+  if library == 0
+    fail f"there is no Vulkan here. The driver of the graphics card brings {names[0]}."
+  c.vk_instance = try vulkan_function(library, "vkCreateInstance")
+  c.vk_cards = try vulkan_function(library, "vkEnumeratePhysicalDevices")
+  c.vk_count_cards = try vulkan_function(library, "vkEnumeratePhysicalDevices")
+  c.vk_about = try vulkan_function(library, "vkGetPhysicalDeviceProperties")
+  c.vk_families = try vulkan_function(library, "vkGetPhysicalDeviceQueueFamilyProperties")
+  c.vk_device = try vulkan_function(library, "vkCreateDevice")
+  c.vk_queue = try vulkan_function(library, "vkGetDeviceQueue")
+  c.vk_buffer = try vulkan_function(library, "vkCreateBuffer")
+  c.vk_needs = try vulkan_function(library, "vkGetBufferMemoryRequirements")
+  c.vk_memories = try vulkan_function(library, "vkGetPhysicalDeviceMemoryProperties")
+  c.vk_memory = try vulkan_function(library, "vkAllocateMemory")
+  c.vk_put = try vulkan_function(library, "vkBindBufferMemory")
+  c.vk_map = try vulkan_function(library, "vkMapMemory")
+  c.vk_module = try vulkan_function(library, "vkCreateShaderModule")
+  c.vk_set_layout = try vulkan_function(library, "vkCreateDescriptorSetLayout")
+  c.vk_layout = try vulkan_function(library, "vkCreatePipelineLayout")
+  c.vk_pipeline = try vulkan_function(library, "vkCreateComputePipelines")
+  c.vk_pool = try vulkan_function(library, "vkCreateDescriptorPool")
+  c.vk_sets = try vulkan_function(library, "vkAllocateDescriptorSets")
+  c.vk_write = try vulkan_function(library, "vkUpdateDescriptorSets")
+  c.vk_command_pool = try vulkan_function(library, "vkCreateCommandPool")
+  c.vk_commands = try vulkan_function(library, "vkAllocateCommandBuffers")
+  c.vk_begin = try vulkan_function(library, "vkBeginCommandBuffer")
+  c.vk_use = try vulkan_function(library, "vkCmdBindPipeline")
+  c.vk_use_sets = try vulkan_function(library, "vkCmdBindDescriptorSets")
+  c.vk_start = try vulkan_function(library, "vkCmdDispatch")
+  c.vk_copy = try vulkan_function(library, "vkCmdCopyBuffer")
+  c.vk_barrier = try vulkan_function(library, "vkCmdPipelineBarrier")
+  c.vk_end = try vulkan_function(library, "vkEndCommandBuffer")
+  c.vk_submit = try vulkan_function(library, "vkQueueSubmit")
+  c.vk_wait = try vulkan_function(library, "vkQueueWaitIdle")
+  c.vk_drop_buffer = try vulkan_function(library, "vkDestroyBuffer")
+  c.vk_drop_memory = try vulkan_function(library, "vkFreeMemory")
+  c.vk_drop_pool = try vulkan_function(library, "vkDestroyDescriptorPool")
+  c.vk_drop_set_layout = try vulkan_function(library, "vkDestroyDescriptorSetLayout")
+  c.vk_drop_layout = try vulkan_function(library, "vkDestroyPipelineLayout")
+  c.vk_drop_pipeline = try vulkan_function(library, "vkDestroyPipeline")
+  c.vk_drop_module = try vulkan_function(library, "vkDestroyShaderModule")
+  c.vk_drop_commands = try vulkan_function(library, "vkDestroyCommandPool")
+  c.vk_drop_device = try vulkan_function(library, "vkDestroyDevice")
+  c.vk_function = try vulkan_function(library, "vkGetInstanceProcAddr")
+  c.vk_drop_instance = try vulkan_function(library, "vkDestroyInstance")
+
+fn vulkan_function(library: int, name: text) -> int or mistake
+  let at = find_in(library, name)
+  if at == 0
+    fail f"the Vulkan here has no {name}."
+  return at
 
 fn put64(b: bytes, at: int, n: int)
   put_int32(b, at, bit_and(n, 4294967295))
@@ -88,6 +149,7 @@ fn worth(kind: int) -> int
 
 fn best_card() -> Card or mistake
   let c = Card()
+  try find_vulkan(c)
   let out = bytes(8)
   let info = bytes(64)
   put_int32(info, 0, 1)
@@ -95,20 +157,20 @@ fn best_card() -> Card or mistake
   let program = bytes(48)
   put_int32(program, 44, 4198400)
   put64(info, 24, place(program))
-  try fine("starting Vulkan", vk_instance(info, 0, out))
+  try fine("starting Vulkan", vk_instance(c.vk_instance, info, 0, out))
   c.instance = get64(out, 0)
   let count = bytes(4)
-  try fine("looking for cards", vk_count_cards(c.instance, count, 0))
+  try fine("looking for cards", vk_count_cards(c.vk_count_cards, c.instance, count, 0))
   if get_int32(count, 0) == 0
     fail "there is no graphics card here that Vulkan can use."
   let cards = bytes(get_int32(count, 0) * 8)
-  try fine("looking for cards", vk_cards(c.instance, count, cards))
+  try fine("looking for cards", vk_cards(c.vk_cards, c.instance, count, cards))
   let card = 0
   let best = 0
   for i in 0..get_int32(count, 0)
     let about = bytes(1024)
-    vk_about(get64(cards, i * 8), about)
-    let family = family_of(get64(cards, i * 8))
+    vk_about(c.vk_about, get64(cards, i * 8), about)
+    let family = family_of(c, get64(cards, i * 8))
     if family >= 0 and worth(get_int32(about, 16)) > best
       best = worth(get_int32(about, 16))
       card = get64(cards, i * 8)
@@ -141,15 +203,15 @@ fn best_card() -> Card or mistake
     put64(words, 0, place(letters))
     put_int32(d, 48, 1)
     put64(d, 56, place(words))
-    c.can_share = vk_device(card, d, 0, out) == 0
+    c.can_share = vk_device(c.vk_device, card, d, 0, out) == 0
     put_int32(d, 48, 0)
   if not c.can_share
-    try fine("opening it", vk_device(card, d, 0, out))
+    try fine("opening it", vk_device(c.vk_device, card, d, 0, out))
   c.device = get64(out, 0)
-  vk_queue(c.device, c.family, 0, out)
+  vk_queue(c.vk_queue, c.device, c.family, 0, out)
   c.queue = get64(out, 0)
   let m = bytes(520)
-  vk_memories(card, m)
+  vk_memories(c.vk_memories, card, m)
   # The first kind of each is the one that the driver likes best.
   let i = get_int32(m, 0) - 1
   while i >= 0
@@ -164,13 +226,13 @@ fn best_card() -> Card or mistake
   # Commands can be written again.
   put_int32(p, 16, 2)
   put_int32(p, 20, c.family)
-  try fine("its commands", vk_command_pool(c.device, p, 0, out))
+  try fine("its commands", vk_command_pool(c.vk_command_pool, c.device, p, 0, out))
   c.pool = get64(out, 0)
   let a = bytes(32)
   put_int32(a, 0, 40)
   put64(a, 16, c.pool)
   put_int32(a, 28, 1)
-  try fine("its commands", vk_commands(c.device, a, out))
+  try fine("its commands", vk_commands(c.vk_commands, c.device, a, out))
   c.commands = get64(out, 0)
   return c
 
@@ -181,11 +243,11 @@ fn about_at(b: bytes, from: int) -> bytes
   return out
 
 # The first group of queues that runs kernels, or -1.
-fn family_of(card: int) -> int
+fn family_of(c: Card, card: int) -> int
   let count = bytes(4)
   put_int32(count, 0, 16)
   let all = bytes(16 * 24)
-  vk_families(card, count, all)
+  vk_families(c.vk_families, card, count, all)
   for i in 0..get_int32(count, 0)
     if bit_and(get_int32(all, i * 24), 2) == 2
       return i
@@ -196,24 +258,34 @@ fn list_at(c: Card, list: int) -> CardList
     stop(f"the card has no list {list}, or it was dropped")
   return c.lists[list]
 
-# `shared` memory is seen by the processor too, which is slower for the card.
-fn memory_of(c: Card, size: int, shared: bool) -> int or mistake
+# A place for a list that isn't there yet.
+fn free_place(c: Card) -> int
   let n = 0
   while n < length(c.lists) and c.lists[n].buffer != 0
     n += 1
   if n == length(c.lists)
     push(c.lists, CardList())
-  let l = c.lists[n]
-  if size >= c.share_from and not shared
+  return n
+
+# `shared` memory is seen by the processor too, which is slower for the card.
+fn memory_of(c: Card, size: int, shared: bool) -> int or mistake
+  let n = free_place(c)
+  let code = open_memory(c, c.lists[n], size, shared, 0)
+  try fine(f"a list of {size // 1048576} MB", code)
+  return n
+
+# Memory for a table. A large one gets it from CUDA when cuBLAS is there.
+fn table_memory(c: Card, size: int) -> int or mistake
+  if size >= c.share_from
     start_cuda(c)
+    let n = free_place(c)
+    let l = c.lists[n]
     let handle = cuda_memory(c, l, size)
     if l.seen != 0
       if open_memory(c, l, size, false, handle) == 0
         return n
       drop_cuda_memory(c, l)
-  let code = open_memory(c, l, size, shared, 0)
-  try fine(f"a list of {size // 1048576} MB", code)
-  return n
+  return try memory_of(c, size, false)
 
 # Makes the list for Vulkan, in memory of its own or in that of CUDA, which has a `handle` and the size `l.room`. Gives back what Vulkan says.
 fn open_memory(c: Card, l: CardList, size: int, shared: bool, handle: int) -> int
@@ -239,13 +311,13 @@ fn open_memory(c: Card, l: CardList, size: int, shared: bool, handle: int) -> in
       put_int32(from, 0, 1000074000)
       put_int32(from, 16, 1)
       put_int32(from, 20, bit_and(handle, 4294967295))
-  let code = vk_buffer(c.device, b, 0, out)
+  let code = vk_buffer(c.vk_buffer, c.device, b, 0, out)
   if code != 0
     close_handle(handle)
     return code
   l.buffer = get64(out, 0)
   let needs = bytes(24)
-  vk_needs(c.device, l.buffer, needs)
+  vk_needs(c.vk_needs, c.device, l.buffer, needs)
   let a = bytes(32)
   put_int32(a, 0, 5)
   put64(a, 16, get64(needs, 0))
@@ -253,19 +325,19 @@ fn open_memory(c: Card, l: CardList, size: int, shared: bool, handle: int) -> in
   if l.seen != 0
     put64(a, 8, place(from))
     put64(a, 16, l.room)
-  code = vk_memory(c.device, a, 0, out)
+  code = vk_memory(c.vk_memory, c.device, a, 0, out)
   close_handle(handle)
   if code == 0
     l.memory = get64(out, 0)
     l.size = size
-    code = vk_put(c.device, l.buffer, l.memory, 0)
+    code = vk_put(c.vk_put, c.device, l.buffer, l.memory, 0)
     if code == 0 and shared
-      code = vk_map(c.device, l.memory, 0, room, 0, out)
+      code = vk_map(c.vk_map, c.device, l.memory, 0, room, 0, out)
       l.place = get64(out, 0)
     if code != 0
-      vk_drop_memory(c.device, l.memory, 0)
+      vk_drop_memory(c.vk_drop_memory, c.device, l.memory, 0)
   if code != 0
-    vk_drop_buffer(c.device, l.buffer, 0)
+    vk_drop_buffer(c.vk_drop_buffer, c.device, l.buffer, 0)
     l.buffer = 0
     l.memory = 0
     l.place = 0
@@ -279,8 +351,8 @@ fn pick_memory(c: Card, shared: bool) -> int
 
 fn drop_memory(c: Card, list: int)
   let l = list_at(c, list)
-  vk_drop_buffer(c.device, l.buffer, 0)
-  vk_drop_memory(c.device, l.memory, 0)
+  vk_drop_buffer(c.vk_drop_buffer, c.device, l.buffer, 0)
+  vk_drop_memory(c.vk_drop_memory, c.device, l.memory, 0)
   drop_cuda_memory(c, l)
   l.buffer = 0
   l.memory = 0
@@ -300,18 +372,18 @@ fn begin_work(c: Card) or mistake
   let b = bytes(32)
   put_int32(b, 0, 42)
   put_int32(b, 16, 1)
-  try fine("starting work", vk_begin(c.commands, b))
+  try fine("starting work", vk_begin(c.vk_begin, c.commands, b))
 
 fn do_work(c: Card) or mistake
-  try fine("finishing its commands", vk_end(c.commands))
+  try fine("finishing its commands", vk_end(c.vk_end, c.commands))
   let all = bytes(8)
   put64(all, 0, c.commands)
   let go = bytes(72)
   put_int32(go, 0, 4)
   put_int32(go, 40, 1)
   put64(go, 48, place(all))
-  try fine("starting work", vk_submit(c.queue, 1, go, 0))
-  try fine("its work", vk_wait(c.queue))
+  try fine("starting work", vk_submit(c.vk_submit, c.queue, 1, go, 0))
+  try fine("its work", vk_wait(c.vk_wait, c.queue))
 
 # What comes after this waits for everything before it, and sees what that wrote.
 fn wait_between(c: Card)
@@ -320,13 +392,13 @@ fn wait_between(c: Card)
   # Written by a kernel or a copy, and read or written by a kernel, a copy or the processor.
   put_int32(b, 16, 64 + 4096)
   put_int32(b, 20, 8 + 32 + 64 + 2048 + 4096 + 8192)
-  vk_barrier(c.commands, 2048 + 4096, 2048 + 4096 + 16384, 0, 1, b, 0, 0, 0, 0)
+  vk_barrier(c.vk_barrier, c.commands, 2048 + 4096, 2048 + 4096 + 16384, 0, 1, b, 0, 0, 0, 0)
 
 fn copy_between(c: Card, from: int, to: int, size: int) or mistake
   try begin_work(c)
   let part = bytes(24)
   put64(part, 16, size)
-  vk_copy(c.commands, from, to, 1, part)
+  vk_copy(c.vk_copy, c.commands, from, to, 1, part)
   wait_between(c)
   try do_work(c)
 
@@ -420,7 +492,7 @@ fn make_kernel(c: Card, code: text, name: text, shares: [bool]) -> int or mistak
   put_int32(m, 0, 16)
   put64(m, 24, length(code))
   put64(m, 32, place(words))
-  try fine("a kernel", vk_module(c.device, m, 0, out))
+  try fine("a kernel", vk_module(c.vk_module, c.device, m, 0, out))
   let module = get64(out, 0)
   let many = length(shares)
   let bound = bytes(24 * many)
@@ -434,13 +506,13 @@ fn make_kernel(c: Card, code: text, name: text, shares: [bool]) -> int or mistak
   put_int32(s, 20, many)
   put64(s, 24, place(bound))
   let set_layout = bytes(8)
-  try fine("a kernel", vk_set_layout(c.device, s, 0, set_layout))
+  try fine("a kernel", vk_set_layout(c.vk_set_layout, c.device, s, 0, set_layout))
   k.set_layout = get64(set_layout, 0)
   let l = bytes(48)
   put_int32(l, 0, 30)
   put_int32(l, 20, 1)
   put64(l, 24, place(set_layout))
-  try fine("a kernel", vk_layout(c.device, l, 0, out))
+  try fine("a kernel", vk_layout(c.vk_layout, c.device, l, 0, out))
   k.layout = get64(out, 0)
   let called = bytes(length(name) + 1)
   for i in 0..length(name)
@@ -453,8 +525,8 @@ fn make_kernel(c: Card, code: text, name: text, shares: [bool]) -> int or mistak
   put64(p, 56, place(called))
   put64(p, 72, k.layout)
   put_int32(p, 88, -1)
-  let code_of = vk_pipeline(c.device, 0, 1, p, 0, out)
-  vk_drop_module(c.device, module, 0)
+  let code_of = vk_pipeline(c.vk_pipeline, c.device, 0, 1, p, 0, out)
+  vk_drop_module(c.vk_drop_module, c.device, module, 0)
   try fine(f"the kernel `{name}`", code_of)
   k.pipeline = get64(out, 0)
   push(c.kernels, k)
@@ -487,7 +559,7 @@ fn make_job(c: Card, kernel: int, lists: [int], count: int) -> int or mistake
   put_int32(p, 20, 1)
   put_int32(p, 24, 2)
   put64(p, 32, place(sizes))
-  try fine("a job", vk_pool(c.device, p, 0, out))
+  try fine("a job", vk_pool(c.vk_pool, c.device, p, 0, out))
   j.pool = get64(out, 0)
   let layout = bytes(8)
   put64(layout, 0, k.set_layout)
@@ -496,7 +568,7 @@ fn make_job(c: Card, kernel: int, lists: [int], count: int) -> int or mistake
   put64(a, 16, j.pool)
   put_int32(a, 24, 1)
   put64(a, 32, place(layout))
-  try fine("a job", vk_sets(c.device, a, out))
+  try fine("a job", vk_sets(c.vk_sets, c.device, a, out))
   j.set = get64(out, 0)
   let infos = bytes(24 * many)
   let writes = bytes(64 * many)
@@ -509,7 +581,7 @@ fn make_job(c: Card, kernel: int, lists: [int], count: int) -> int or mistake
     put_int32(writes, i * 64 + 32, 1)
     put_int32(writes, i * 64 + 36, kind_of(k.shares[i]))
     put64(writes, i * 64 + 48, place(infos) + i * 24)
-  vk_write(c.device, many, writes, 0, 0)
+  vk_write(c.vk_write, c.device, many, writes, 0, 0)
   for i in 0..length(c.jobs)
     if c.jobs[i].pool == 0
       c.jobs[i] = j
@@ -567,32 +639,32 @@ fn run_kernels(c: Card, jobs: [int], from: int, to: int) or mistake
         c.lists[j.lists[k]].read = c.waits
     let set = bytes(8)
     put64(set, 0, j.set)
-    vk_use(c.commands, 1, j.pipeline)
-    vk_use_sets(c.commands, 1, j.layout, 0, 1, set, 0, 0)
-    vk_start(c.commands, j.groups, 1, 1)
+    vk_use(c.vk_use, c.commands, 1, j.pipeline)
+    vk_use_sets(c.vk_use_sets, c.commands, 1, j.layout, 0, 1, set, 0, 0)
+    vk_start(c.vk_start, c.commands, j.groups, 1, 1)
   wait_between(c)
   try do_work(c)
 
 fn drop_the_job(c: Card, job: int)
   let j = job_at(c, job)
-  vk_drop_pool(c.device, j.pool, 0)
+  vk_drop_pool(c.vk_drop_pool, c.device, j.pool, 0)
   j.pool = 0
 
 fn shut_card(c: Card)
-  vk_wait(c.queue)
+  vk_wait(c.vk_wait, c.queue)
   for j in c.jobs
     if j.pool != 0
-      vk_drop_pool(c.device, j.pool, 0)
+      vk_drop_pool(c.vk_drop_pool, c.device, j.pool, 0)
   for k in c.kernels
-    vk_drop_pipeline(c.device, k.pipeline, 0)
-    vk_drop_layout(c.device, k.layout, 0)
-    vk_drop_set_layout(c.device, k.set_layout, 0)
+    vk_drop_pipeline(c.vk_drop_pipeline, c.device, k.pipeline, 0)
+    vk_drop_layout(c.vk_drop_layout, c.device, k.layout, 0)
+    vk_drop_set_layout(c.vk_drop_set_layout, c.device, k.set_layout, 0)
   for l in c.lists
     if l.buffer != 0
-      vk_drop_buffer(c.device, l.buffer, 0)
-      vk_drop_memory(c.device, l.memory, 0)
+      vk_drop_buffer(c.vk_drop_buffer, c.device, l.buffer, 0)
+      vk_drop_memory(c.vk_drop_memory, c.device, l.memory, 0)
       drop_cuda_memory(c, l)
   stop_cuda(c)
-  vk_drop_commands(c.device, c.pool, 0)
-  vk_drop_device(c.device, 0)
-  vk_drop_instance(c.instance, 0)
+  vk_drop_commands(c.vk_drop_commands, c.device, c.pool, 0)
+  vk_drop_device(c.vk_drop_device, c.device, 0)
+  vk_drop_instance(c.vk_drop_instance, c.instance, 0)

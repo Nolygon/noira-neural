@@ -73,11 +73,10 @@ record Work format=Format.f32 columns=0 size=0 words=0
 fn is_packed(format: Format) -> bool
   return format == Format.q8_0 or format == Format.q4_0
 
-# Each table is cut into about so many pieces. With more of them, the cores would share out the weights and the words of the same piece of
-# memory, and wait for each other. 12 rows are four times three, and three times four.
-const pieces = 24
-
+# Each table is cut into about three pieces for each core. With more of them, the cores would share out the weights and the words of the same
+# piece of memory, and wait for each other. 12 rows are four times three, and three times four.
 fn rows_in_piece(rows: int, format: Format) -> int
+  let pieces = core_count() * 3
   let least = 12
   if is_packed(format)
     least = rows_together
@@ -99,18 +98,33 @@ fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number
         many_words_f16(work, file, from, rows, x, groups, out)
     Format.q8_0, Format.q4_0
       if work.words == 1
-        let g = groups[0]
-        for r in 0..rows
-          if work.format == Format.q8_0
-            out[r] = row_q8(file, from + r * work.size, g.packed, g.scales, 0, work.columns // 32)
-          else
-            out[r] = row_q4(file, from + r * work.size, g.packed, g.scales, 0, work.columns // 32)
+        one_word_packed(work, file, from, rows, groups[0], out)
       else
         if work.words <= few_words
           few_words_packed(work, file, from, rows, groups, out)
         else
           many_words_packed(work, file, from, rows, groups, out)
   return out
+
+# Four rows together, and then those that are left.
+fn one_word_packed(work: Work, file: bytes, from: int, rows: int, g: Group, out: [number])
+  let blocks = work.columns // 32
+  let sums = filled(4, 0.0)
+  for four in 0..rows // 4
+    let at = from + four * 4 * work.size
+    for i in 0..4
+      sums[i] = 0.0
+    if work.format == Format.q8_0
+      four_rows_q8(file, at, work.size, g.packed, g.scales, blocks, sums)
+    else
+      four_rows_q4(file, at, work.size, g.packed, g.scales, g.less, blocks, sums)
+    for i in 0..4
+      out[four * 4 + i] = sums[i]
+  for r in rows // 4 * 4..rows
+    if work.format == Format.q8_0
+      out[r] = row_q8(file, from + r * work.size, g.packed, g.scales, 0, blocks)
+    else
+      out[r] = row_q4(file, from + r * work.size, g.packed, g.scales, 0, blocks)
 
 # The rows as they are in the file, because putting eight together only pays with more words.
 fn few_words_packed(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
@@ -335,37 +349,27 @@ fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes
     g.packed = bytes(blocks * words * 32)
     g.scales = filled(blocks * words, 0.0)
     g.less = filled(blocks * words, 0.0)
-    let whole = filled(32, 0.0)
     for w in 0..words
       for b in 0..blocks
-        pack_block(g, x, at + w * columns + b * 32, b * words + w, whole)
+        pack_block(g, x, at + w * columns + b * 32, b * words + w)
   return g
 
-# `whole` is room for 32 numbers.
-fn pack_block(g: Group, x: [number], at: int, to: int, whole: [number])
-  # Four at a time, because the processor can look for them side by side.
-  let m0 = 0.0
-  let m1 = 0.0
-  let m2 = 0.0
-  let m3 = 0.0
-  for i in 0..8
-    m0 = max(m0, abs(x[at + i * 4]))
-    m1 = max(m1, abs(x[at + i * 4 + 1]))
-    m2 = max(m2, abs(x[at + i * 4 + 2]))
-    m3 = max(m3, abs(x[at + i * 4 + 3]))
-  let scale = max(max(m0, m1), max(m2, m3)) / 127.0
+fn pack_block(g: Group, x: [number], at: int, to: int)
+  let most = 0.0
+  for i in 0..32
+    most = max(most, abs(x[at + i]))
+  let scale = most / 127.0
   let by = 0.0
   if scale > 0.0
     by = 1.0 / scale
+  let packed = g.packed
+  let first = to * 32
+  let sum = 0
   # A number this large has no room for a fraction, so adding it rounds to the nearest whole number, and to the even one for a half.
   for i in 0..32
-    whole[i] = x[at + i] * by + 12582912.0 - 12582912.0
-  let packed = g.packed
-  let sum = 0
-  for i in 0..32
-    let n = int(whole[i])
-    sum += n
-    put_byte(packed, to * 32 + i, bit_and(n, 255))
+    let whole = int(x[at + i] * by + 12582912.0 - 12582912.0)
+    put_byte(packed, first + i, bit_and(whole, 255))
+    sum += whole
   g.scales[to] = with_16_bits(scale)
   g.less[to] = number(sum * 8)
 
@@ -406,7 +410,29 @@ fn four_q4(rows: bytes, from: int, packed: bytes, scales: [number], less: [numbe
           sum += shift_right(get_byte(rows, a), 4) * (bit_xor(get_byte(packed, c + 16), 128) - 128) + shift_right(get_byte(rows, a + 1), 4) * (bit_xor(get_byte(packed, c + 17), 128) - 128) + shift_right(get_byte(rows, a + 2), 4) * (bit_xor(get_byte(packed, c + 18), 128) - 128) + shift_right(get_byte(rows, a + 3), 4) * (bit_xor(get_byte(packed, c + 19), 128) - 128)
         sums[t * 8 + j] = multiply_add(get_number16(rows, at + j * 2) * by, number(sum) - low, sums[t * 8 + j])
 
-# One row as it is in the file, with four words and then with one.
+# Rows as they are in the file: four of them, each `wide` bytes behind the last one, with one word.
+fn four_rows_q8(raw: bytes, from: int, wide: int, packed: bytes, scales: [number], blocks: int, sums: [number])
+  for b in 0..blocks
+    let at = from + b * 34
+    for t in 0..4
+      let row = at + t * wide
+      let sum = 0
+      for i in 0..32
+        sum += (bit_xor(get_byte(raw, row + 2 + i), 128) - 128) * (bit_xor(get_byte(packed, b * 32 + i), 128) - 128)
+      sums[t] = multiply_add(get_number16(raw, row) * scales[b], number(sum), sums[t])
+
+fn four_rows_q4(raw: bytes, from: int, wide: int, packed: bytes, scales: [number], less: [number], blocks: int, sums: [number])
+  for b in 0..blocks
+    let at = from + b * 18
+    for t in 0..4
+      let row = at + t * wide
+      let sum = 0
+      for i in 0..16
+        let one = get_byte(raw, row + 2 + i)
+        sum += bit_and(one, 15) * (bit_xor(get_byte(packed, b * 32 + i), 128) - 128) + shift_right(one, 4) * (bit_xor(get_byte(packed, b * 32 + 16 + i), 128) - 128)
+      sums[t] = multiply_add(get_number16(raw, row) * scales[b], number(sum) - less[b], sums[t])
+
+# One row with four words, and then with one.
 fn row_four_q8(raw: bytes, from: int, packed: bytes, scales: [number], packed_at: int, blocks: int, sums: [number])
   let first = packed_at * 32
   for b in 0..blocks

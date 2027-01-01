@@ -2,11 +2,11 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 170 KB and needs nothing else.
 
-**Status:** the first version. It works, and it is checked against llama.cpp, and it is about as fast as llama.cpp, except for reading with 16-bit models and with small models on several cores. Names can still change.
+**Status:** the first version. It works and is checked against llama.cpp. With 8 and 4 bits it is mostly faster than llama.cpp built for AVX2, and with 16 bits it reads questions more slowly. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.202 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.204 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -67,16 +67,16 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 
 | Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
 |---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 61 / 53 | 163 / 157 | 300 / 294 | 857 / 1,082 | 246 / 216 |
-| Qwen2.5 0.5B, 8 bits | 20 / 17 | 62 / 40 | 104 / 101 | 302 / 209 to 385 | 612 / 740 |
-| Qwen2.5 0.5B, 4 bits | 22 / 24 | 73 / 53 | 129 / 103 | 419 / 384 | 440 / 697 |
-| Qwen2.5 0.5B, 16 bits | 13 / 14 | 42 / 40 | 62 / 99 | 221 / 371 | 1,057 / 1,302 |
+| SmolLM2 135M, 8 bits | 80 / 56 | 179 / 148 | 321 / 297 | 1,007 / 1,081 | 246 / 216 |
+| Qwen2.5 0.5B, 8 bits | 25 / 16 | 73 / 45 | 106 / 99 | 377 / 382 | 614 / 740 |
+| Qwen2.5 0.5B, 4 bits | 30 / 25 | 94 / 56 | 135 / 104 | 444 / 383 | 442 / 696 |
+| Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
 
-Other programs on the same computer change these numbers, most of all with 4 cores. Where one tool varied a lot between runs, both ends are there.
+Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
 
 The question has about 280 tokens, and 32 are written. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
-These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. The answer stays exactly the same. With Qwen2.5 on 4 cores, repeating a text with corrections went about twice as fast. Other answers gain less, or nothing when little repeats. llama.cpp can guess as well, but that isn't compared here.
+These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. The answer stays exactly the same. With Qwen2.5 on 4 cores, repeating a text with corrections went up to twice as fast. Other answers gain less, or nothing when little repeats. llama.cpp can guess as well, but that isn't compared here.
 
 ## License
 

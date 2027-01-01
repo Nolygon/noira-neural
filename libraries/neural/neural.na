@@ -14,7 +14,7 @@ use pick
 use curves
 use guess
 
-const version = "0.0.10"
+const version = "0.0.11"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 smollm

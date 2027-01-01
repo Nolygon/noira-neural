@@ -6,7 +6,7 @@ Runs language models on your own computer. It is a library for [Noira](https://g
 
 ## Try it
 
-Build the program with Noira 0.3.206 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.207 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural

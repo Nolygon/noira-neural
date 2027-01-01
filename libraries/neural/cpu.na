@@ -388,9 +388,9 @@ fn pack_block(g: Group, x: [number], at: int, to: int)
   let sum = 0
   # A number this large has no room for a fraction, so adding it rounds to the nearest whole number, and to the even one for a half.
   for i in 0..32
-    let whole = int(x[at + i] * by + 12582912.0 - 12582912.0)
-    put_byte(packed, first + i, bit_and(whole, 255))
-    sum += whole
+    put_byte(packed, first + i, bit_and(int(x[at + i] * by + 12582912.0 - 12582912.0), 255))
+  for i in 0..32
+    sum += bit_xor(get_byte(packed, first + i), 128) - 128
   g.scales[to] = with_16_bits(scale)
   g.less[to] = number(sum * 8)
   g.lows[to] = g.scales[to] * number(sum)

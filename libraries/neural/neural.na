@@ -15,7 +15,7 @@ use pick
 use curves
 use guess
 
-const version = "0.0.24"
+const version = "0.0.25"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 llama3 smollm
@@ -57,14 +57,18 @@ record Model name="" chats=false turn_start="" turn_middle="" turn_end="" file:b
 #
 # `told` are the tokens so far. With `guesses`, the layers also get some tokens that could come next, which `guess.na` explains. The answer
 # comes sooner then, and is the same. `guessed` are those of the last `guesses_made` that weren't needed yet, and `ahead` has the scores after
-# each. `way` is how they were found, and `ways` has how well each way did.
-record Talk room=0 used=0 keys:[Kept] values:[Kept] memories:[Memory] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] ahead:[number] helper:Helper
+# each. `way` is how they were found, and `ways` has how well each way did. `promises` are guesses whose tokens aren't all known yet, and
+# `kept_promises` the last ones that are.
+record Talk room=0 used=0 keys:[Kept] values:[Kept] memories:[Memory] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] promises:[Promise] kept_promises:[Promise] ahead:[number] helper:Helper
   word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] gated:[number] upped:[number] row:[number] entered:[number] flowed:[number] cos:[number] sin:[number]
   heat=0.0 few=40 enough=0.95 seed=1
   piece="" said=0 most=1000000000 waiting=-1 held=""
 
 # How many tokens a way to guess gave, and how many microseconds it took. Both count less the longer ago it was.
 record Way tokens=0.0 time=0.0
+
+# What would have come next if the text went on as before, where `level` tokens were the same, and how many of them were right so far.
+record Promise level=0 guesses:[int] right=0
 
 # A smaller model that guesses for a larger one, and what it has seen so far.
 record Helper model:Model talk:Talk

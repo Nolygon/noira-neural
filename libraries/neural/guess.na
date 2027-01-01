@@ -14,39 +14,47 @@ use curves
 # With the token that is certain, as many as are multiplied together.
 const few_guesses = group_of_words - 1
 const many_guesses = 2 * group_of_words - 1
+const most_guesses = 4 * group_of_words - 1
 
 # How many tokens are compared to find a place that is like now.
-const most_alike = 5
+const most_alike = 16
 
 # Goes on with one token, which was picked before.
 #
-# Guesses only save time when enough of them are right, and that depends on the model, the computer and the text. So each way to guess keeps
-# count of its time and of the tokens that came of it, and the fastest is used. The time never changes the answer.
+# Guesses only save time when enough of them are right, and that depends on the model, the computer and the text. Guesses from earlier text cost
+# nothing to make, so each token says how good they would have been even when the layers don't get them. With the time that rounds of each size
+# take, this tells which is fastest. The time never changes the answer.
 # A model that keeps a state can't take back a wrong guess, so it gets none.
 fn go_on(m: Model, t: Talk, token: int)
+  check_promises(t, token)
   if length(t.guessed) > 0 and t.guessed[0] == token
     # The layers have seen this one already.
     remove(t.guessed, 0)
     push(t.told, token)
     t.used += 1
-    t.ways[t.way].tokens += 1.0
+    if t.way == way_helper
+      t.ways[way_helper].tokens += 1.0
     show_scores_ahead(t, t.guesses_made - length(t.guessed))
     return
   let start = clock()
-  while length(t.ways) <= way_helper
+  while length(t.ways) < way_rounds + 3
     push(t.ways, Way())
   t.guessed = []
   t.way = way_alone
-  if t.guesses and not m.flows and t.used + group_of_words <= t.room
+  if t.guesses and not m.flows and t.used + most_guesses < t.room
     let found = most_like_now(t, token)
-    let repeats = way_alone
+    let likely: [int] = []
+    let level = 0
     if found >= 0
-      repeats = alike(t.told, found, token) - 1
-    t.way = best_way(t, repeats)
+      level = alike(t.told, found, token)
+      likely = next_guesses(t, token, found)
+      push(t.promises, Promise(level=level, guesses=copy(likely)))
+    let count = choose(t, level)
     if t.way == way_helper
       t.guessed = guesses_of_helper(t, token)
-    else if t.way != way_alone
-      t.guessed = next_guesses(t, token, found)
+    else
+      for i in 0..count
+        push(t.guessed, likely[i])
   t.guesses_made = length(t.guessed)
   if t.guesses_made == 0
     feed(m, t, [token])
@@ -62,29 +70,85 @@ fn go_on(m: Model, t: Talk, token: int)
   way.tokens = way.tokens * 0.9 + 1.0
   way.time = way.time * 0.9 + number(clock() - start)
 
-# A token alone is the first way. Then come guesses from what was said before, for two tokens in a row that are the same, for three and so on,
-# and last the helper.
+# A token alone is the first way, then the helper, and then rounds with few, many and most guesses from what was said before.
 const way_alone = 0
-const way_helper = most_alike
+const way_helper = 1
+const way_rounds = 2
 
-# `repeats` is the way for what was said before, or `way_alone`.
-fn best_way(t: Talk, repeats: int) -> int
-  let best = way_alone
+# Chooses the way with the most tokens for its time, and says how many guesses from earlier text it takes. `level` is how many tokens were the
+# same there, or 0.
+fn choose(t: Talk, level: int) -> int
   # The first tokens show how long one takes alone.
-  if t.ways[way_alone].tokens < 2.5
-    return best
-  for way in [repeats, way_helper]
-    if way == way_alone or way == way_helper and not t.helper
-      continue
-    let w = t.ways[way]
-    if w.time == 0.0 or w.tokens * t.ways[best].time > t.ways[best].tokens * w.time
-      best = way
+  let alone = t.ways[way_alone]
+  if alone.tokens < 2.5
+    return 0
+  let one = alone.time / alone.tokens
+  let best = 1.0 / one
+  let count = 0
+  if t.helper
+    let w = t.ways[way_helper]
+    if w.time == 0.0 or w.tokens / w.time > best
+      t.way = way_helper
+      if w.time > 0.0
+        best = w.tokens / w.time
     else
       # So that it gets another chance after a while.
       w.time *= 0.98
-  if best != way_alone
-    t.ways[way_alone].time *= 0.98
-  return best
+  if level == 0
+    return count
+  let guesses = few_guesses
+  for size in 0..3
+    let w = t.ways[way_rounds + size]
+    # Before the first round of a size, it seems to take as long as half of its tokens alone.
+    let time = one * number(guesses + 1) * 0.5
+    if w.time > 0.0
+      time = w.time / w.tokens
+    let rate = (1.0 + likely_right(t, level, guesses)) / time
+    if rate > best
+      best = rate
+      t.way = way_rounds + size
+      count = guesses
+    else if w.time > 0.0
+      w.time *= 0.995
+    guesses = guesses * 2 + 1
+  return count
+
+# How many of the first `guesses` were right on average, after as many tokens that were the same.
+fn likely_right(t: Talk, level: int, guesses: int) -> number
+  let sum = 0.0
+  # Before there is anything to go by, each guess is right as often as not, and more often after more tokens that were the same.
+  let tries = 1.0
+  let share = number(level) / number(level + 2)
+  let right = share
+  for i in 0..guesses
+    sum += right
+    right *= share
+  for p in t.kept_promises
+    if kind_of(p.level) == kind_of(level)
+      sum += number(min(p.right, guesses))
+      tries += 1.0
+  return sum / tries
+
+fn kind_of(level: int) -> int
+  if level >= most_alike
+    return most_alike
+  if level >= 8
+    return 8
+  return min(level, 4)
+
+# Looks at what would have been guessed before, now that the next token is known.
+fn check_promises(t: Talk, token: int)
+  let open: [Promise] = []
+  for p in t.promises
+    if p.guesses[p.right] == token
+      p.right += 1
+      if p.right < length(p.guesses)
+        push(open, copy(p))
+        continue
+    push(t.kept_promises, copy(p))
+    if length(t.kept_promises) > 64
+      remove(t.kept_promises, 0)
+  t.promises = open
 
 fn show_scores_ahead(t: Talk, which: int)
   let from = which * length(t.scores)
@@ -108,7 +172,7 @@ fn most_like_now(t: Talk, token: int) -> int
 fn next_guesses(t: Talk, token: int, found: int) -> [int]
   let out: [int] = []
   let count = length(t.told)
-  for i in 0..few_guesses
+  for i in 0..most_guesses
     # What comes after the end is the token itself, and then the guesses so far.
     let from = found + 1 + i
     if from < count

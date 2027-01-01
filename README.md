@@ -6,7 +6,7 @@ Runs language models on your own computer. It is a library for [Noira](https://g
 
 ## Try it
 
-Build the program with Noira 0.3.221 or later. It has no release yet, so [build it yourself](https://github.com/Nolygon/Noira#readme) from `main`:
+Build the program with Noira 0.3.226 or later. It has no release yet, so [build it yourself](https://github.com/Nolygon/Noira#readme) from `main`:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -78,7 +78,7 @@ Other programs on the same computer change these numbers by up to a tenth, most 
 
 The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text, and for Q4_K_M 140. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.5%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
-These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself what that saves, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
+These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself how often such guesses are right and what checking them takes, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
 
 With `--helper SMALL.gguf`, a smaller model with the same tokens guesses too, which also keeps the answer. Qwen2.5 0.5B helped Qwen2.5 1.5B to write code about 15 to 20% faster, and a story about 10% slower. It is meant for larger models, which weren't tried yet.
 

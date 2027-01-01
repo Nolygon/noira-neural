@@ -7,6 +7,7 @@
 #
 # `q4_k` and `q6_k` keep 256 weights together, and `eights.na` explains them. Files named Q4_K_M use both.
 use eights
+use cpu
 
 enum Format f32 f16 q8_0 q5_0 q4_0 q6_k q4_k
 
@@ -108,7 +109,7 @@ fn unpack(format: Format, raw: bytes, at: int, count: int, out: [number])
         read_q6(raw, from, 0, 1, 1, whole)
         for i in 0..256
           let size = number(bit_xor(get_byte(raw, from + 192 + i // 16), 128) - 128)
-          out[b * 256 + i] = get_number16(raw, from + 208) * size * number(bit_xor(get_byte(whole, i), 128) - 128)
+          out[b * 256 + i] = get_number16(raw, from + 208) * size * number(get_byte(whole, i) - 32)
     Format.q4_k
       let ready = bytes(ready_piece)
       for b in 0..count // 256
@@ -153,3 +154,30 @@ fn test_unpack()
   expect(out[0] == 3.5)
   expect(out[16] == 0.5)
   expect(out[1] == -4.0)
+
+# A row as numbers and a multiplication read the same weights. Each word has a single 1, so it gets one weight of every row.
+fn test_unpack_and_multiply()
+  for format in [Format.q8_0, Format.q5_0, Format.q4_0, Format.q6_k, Format.q4_k]
+    let size = 256 // block_of(format) * block_bytes(format)
+    let rows = 11
+    let raw = bytes(size * rows)
+    for i in 0..length(raw)
+      # Small enough that no scale with 16 bits is infinite.
+      put_byte(raw, i, (i * 167 + i // 7 * 13) % 120)
+    let table = Table(format=format, columns=256, rows=rows, row_bytes=size)
+    let row = filled(256, 0.0)
+    for words in [1, 16]
+      let c = new_cpu(true, false)
+      let x = filled(256 * words, 0.0)
+      for w in 0..words
+        x[w * 256 + w * 17 % 256] = 1.0
+      let out = filled(rows * words, 0.0)
+      pack(c, x, 256, words)
+      multiply(c, raw, table, x, words, out)
+      for r in 0..rows
+        unpack(format, raw, r * size, 256, row)
+        let top = 0.0
+        for weight in row
+          top = max(top, abs(weight))
+        for w in 0..words
+          expect(abs(out[w * rows + r] - row[w * 17 % 256]) <= top * 0.001)

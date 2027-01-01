@@ -54,6 +54,11 @@ fn test_q8_0()
 fn test_q4_0()
   try compare("q4_0", 0.00001, 0.05)
 
+# Files of this kind have `q4_k` and `q6_k`, and here some `q5_0` too. These are the scores of the same weights as 32-bit numbers, because
+# llama.cpp itself is twice as far from them: it rounds 256 numbers of a word together, and this library 32.
+fn test_q4_k_m()
+  try compare("q4_k_m", 0.03, 0.07)
+
 # Layers that keep a state, around one that looks. What they give differs from llama.cpp in the last bits, and with 8 bits that is enough for
 # some numbers to round to the next one.
 fn test_hybrid()
@@ -63,7 +68,7 @@ fn test_hybrid()
 # The same bits on every system and processor.
 fn test_same_bits()
   let sums: [int] = []
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let talk = neural.new_talk(model, 0)
     try neural.tell(model, talk, "The cat, the cat")
@@ -73,11 +78,11 @@ fn test_same_bits()
       put_number(block, 0, score)
       sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
     push(sums, sum)
-  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340])
+  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 966603885])
 
 # A token gets the same bits with others as alone, so an answer doesn't depend on how a question was split.
 fn test_together()
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let what = try read_file("tests/text.txt")
     let tokens = neural.tokens_of(model, what)
@@ -128,7 +133,7 @@ fn test_heat()
 
 # Guesses change the time of an answer, and nothing else.
 fn test_guesses()
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m"]
     for heat in [0.0, 0.4]
       let model = try neural.open_model(f"tests/{name}.gguf")
       let talks: [neural.Talk] = []

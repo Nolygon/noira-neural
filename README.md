@@ -63,7 +63,7 @@ Next come faster reading, then graphics cards through Vulkan, more kinds of mode
 
 ## How fast is it?
 
-Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has noira-neural first, then llama.cpp, which was built for AVX2, as most PCs have it. On processors with more than that, such as AVX-512, it can be faster than here.
+Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has noira-neural first, then llama.cpp, which was built for AVX2, as most PCs have it. On processors with more than that, such as AVX-512 or AMX, it can be faster than here.
 
 | Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
 |---|---|---|---|---|---|

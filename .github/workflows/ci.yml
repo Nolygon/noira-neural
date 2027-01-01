@@ -11,7 +11,6 @@ permissions:
   contents: read
 
 env:
-  NOIRA: https://github.com/Nolygon/Noira/releases/download/compiler-v0.3.59
   # Noira 0.3.199, which has no release yet, so the last release builds it first.
   NOIRA_COMMIT: dfb07b72e954557029c33e3a9c4d32dc5bb22dccd977b6b6a54719639539da2e
 
@@ -39,16 +38,23 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      # Noira is private, so this needs the secret NOIRA_TOKEN: a token that can read the contents of that repository and nothing else.
+      - uses: actions/checkout@v7
+        with:
+          repository: Nolygon/Noira
+          ref: ${{ env.NOIRA_COMMIT }}
+          token: ${{ secrets.NOIRA_TOKEN }}
+          persist-credentials: false
+          path: build/source
       - name: Build Noira 0.3.199
+        env:
+          GH_TOKEN: ${{ secrets.NOIRA_TOKEN }}
         run: |
-          mkdir -p build
-          curl -fsSL -o build/old.exe "$NOIRA/${{ matrix.file }}"
+          gh release download compiler-v0.3.59 --repo Nolygon/Noira --pattern "${{ matrix.file }}" --output build/old.exe
           # Windows has only the first of these, and Macs only the second.
           sum="sha256sum"; command -v sha256sum > /dev/null || sum="shasum -a 256"
           echo "${{ matrix.sha256 }}  build/old.exe" | $sum -c -
           chmod +x build/old.exe
-          git clone -q https://github.com/Nolygon/Noira build/source
-          git -C build/source checkout -q "$NOIRA_COMMIT"
           cd build/source
           ../old.exe build compiler/first.na --out ../first.exe
           ../first.exe build compiler/main.na --out ../noira.exe

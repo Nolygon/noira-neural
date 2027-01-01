@@ -1,0 +1,286 @@
+# The layers of a model, one after the other. Nothing here knows how weights are written down or which device does the math: that is
+# in `formats.na` and `cpu.na`.
+#
+# Each layer first lets the new word look at all words so far (`look`), and then thinks about what it saw (`think`). Both add their
+# result to the numbers of the word. This is how Llama and Qwen 2 work, and many others are close to it. In Granite 4, most layers don't look at
+# the words but keep a state of them (`flow_on`), as Mamba 2 does.
+use gguf
+use neural
+use formats
+use cpu
+use states
+use curves
+
+fn read_layers(g: Gguf, m: Model) or mistake
+  let kind = get(g.texts, "general.architecture", "")
+  if not contains(["llama", "qwen2", "granitehybrid"], kind)
+    fail f"models of the kind `{kind}` don't work yet. `llama`, `qwen2` and `granitehybrid` do."
+  m.kind = kind
+  m.halves = kind == "qwen2"
+  m.width = try fact(g, kind + ".embedding_length")
+  m.heads = try fact(g, kind + ".attention.head_count")
+  # A list says it for each layer, with 0 for those that keep a state.
+  let shared: [int] = []
+  if contains(g.series, kind + ".attention.head_count_kv")
+    shared = try ints_of(g, kind + ".attention.head_count_kv")
+    for one in shared
+      if one != 0
+        m.shared = one
+    for one in shared
+      if one != 0 and one != m.shared
+        fail "its layers have different heads, which doesn't work yet."
+  else
+    m.shared = get(g.ints, kind + ".attention.head_count_kv", m.heads)
+  m.inner = try fact(g, kind + ".feed_forward_length")
+  m.longest = try fact(g, kind + ".context_length")
+  m.epsilon = number(get(g.numbers, kind + ".attention.layer_norm_rms_epsilon", 0.00001))
+  let count = try fact(g, kind + ".block_count")
+  if m.shared < 1 or m.width % m.heads != 0 or m.heads % m.shared != 0
+    fail "its heads don't fit its width."
+  m.each = m.width // m.heads
+  if m.each % 2 != 0 or get(g.ints, kind + ".attention.key_length", m.each) != m.each or get(g.ints, kind + ".rope.dimension_count", m.each) != m.each
+    fail "its heads have a size that doesn't work yet."
+  if contains(g.tables, "rope_freqs.weight") or get(g.texts, kind + ".rope.scaling.type", "none") != "none"
+    fail "it stretches the places of words, which doesn't work yet."
+  if get(g.ints, kind + ".expert_count", 0) > 0
+    fail "it is made of several experts, which doesn't work yet."
+  let base = get(g.numbers, kind + ".rope.freq_base", 10000.0)
+  if base <= 0.0
+    fail "it is damaged."
+  m.look_scale = number(get(g.numbers, kind + ".attention.scale", 0.0))
+  if m.look_scale == 0.0
+    m.look_scale = 1.0 / sqrt(number(m.each))
+  m.word_scale = scale_or_one(g, kind + ".embedding_scale")
+  m.add_scale = scale_or_one(g, kind + ".residual_scale")
+  m.score_scale = 1.0 / scale_or_one(g, kind + ".logit_scale")
+  # Without places, every angle is 0 and nothing turns.
+  let turns = get(g.ints, kind + ".rope.scaling.finetuned", 1) != 0
+  for i in 0..m.each // 2
+    if not turns
+      push(m.slowness, 0.0)
+      continue
+    push(m.slowness, number(long_power_of_e(logarithm(base) * number64(-2 * i) / number64(m.each))))
+  let words = get(g.tables, "token_embd.weight", none)
+  if not words
+    fail "`token_embd.weight` is missing."
+  m.words = words.rows
+  m.table = try add_table(m, g, "token_embd.weight", m.width, m.words)
+  if contains(g.tables, "output.weight")
+    m.out = try add_table(m, g, "output.weight", m.width, m.words)
+  else
+    m.out = m.table
+  m.out_norm = try numbers_of(m, g, "output_norm.weight", m.width)
+  let less = m.each * m.shared
+  if length(shared) > 0 and length(shared) != count
+    fail "it is damaged."
+  for i in 0..count
+    let of = f"blk.{i}."
+    if length(shared) > 0 and shared[i] == 0
+      try read_flow_layer(g, m, kind, of)
+      continue
+    push(m.layers, Layer(look_norm=try numbers_of(m, g, of + "attn_norm.weight", m.width), query=try add_table(m, g, of + "attn_q.weight", m.width, m.width), key=try add_table(m, g, of + "attn_k.weight", m.width, less), value=try add_table(m, g, of + "attn_v.weight", m.width, less), look_out=try add_table(m, g, of + "attn_output.weight", m.width, m.width), think_norm=try numbers_of(m, g, of + "ffn_norm.weight", m.width), gate=try add_table(m, g, of + "ffn_gate.weight", m.width, m.inner), up=try add_table(m, g, of + "ffn_up.weight", m.width, m.inner), down=try add_table(m, g, of + "ffn_down.weight", m.inner, m.width)))
+    let layer = m.layers[i]
+    if contains(g.tables, of + "attn_q.bias")
+      layer.query_bias = try numbers_of(m, g, of + "attn_q.bias", m.width)
+    if contains(g.tables, of + "attn_k.bias")
+      layer.key_bias = try numbers_of(m, g, of + "attn_k.bias", less)
+    if contains(g.tables, of + "attn_v.bias")
+      layer.value_bias = try numbers_of(m, g, of + "attn_v.bias", less)
+
+fn read_flow_layer(g: Gguf, m: Model, kind: text, of: text) or mistake
+  let parts = try fact(g, kind + ".ssm.time_step_rank")
+  let wide = try fact(g, kind + ".ssm.inner_size")
+  let f = Flow(parts=parts, size=try fact(g, kind + ".ssm.state_size"), tail=try fact(g, kind + ".ssm.conv_kernel"))
+  if wide != parts * part_width or get(g.ints, kind + ".ssm.group_count", 1) != 1 or f.tail > 64
+    fail "its states have a size that doesn't work yet."
+  f.fade = try column_of(m, g, of + "ssm_a", parts)
+  f.skip = try column_of(m, g, of + "ssm_d", parts)
+  f.hurry = try numbers_of(m, g, of + "ssm_dt.bias", parts)
+  let width = mixed_width(f)
+  f.mix_bias = try numbers_of(m, g, of + "ssm_conv1d.bias", width)
+  # The file has all words for a number next to each other, and here it is the other way.
+  let rows = try rows_of(m, g, of + "ssm_conv1d.weight", f.tail, width)
+  for k in 0..f.tail
+    for i in 0..width
+      push(f.mix, rows[i * f.tail + k])
+  m.flows = true
+  push(m.layers, Layer(flow=f, enter=try add_table(m, g, of + "ssm_in.weight", m.width, needed_width(f)), leave=try add_table(m, g, of + "ssm_out.weight", wide, m.width), flow_norm=try numbers_of(m, g, of + "ssm_norm.weight", wide), look_norm=try numbers_of(m, g, of + "attn_norm.weight", m.width), think_norm=try numbers_of(m, g, of + "ffn_norm.weight", m.width), gate=try add_table(m, g, of + "ffn_gate.weight", m.width, m.inner), up=try add_table(m, g, of + "ffn_up.weight", m.width, m.inner), down=try add_table(m, g, of + "ffn_down.weight", m.inner, m.width)))
+
+fn scale_or_one(g: Gguf, name: text) -> number
+  let scale = number(get(g.numbers, name, 0.0))
+  if scale == 0.0
+    return 1.0
+  return scale
+
+fn fact(g: Gguf, name: text) -> int or mistake
+  let n = get(g.ints, name, 0)
+  if n < 1 or n > 16777216
+    fail f"`{name}` is missing or can't be right."
+  return n
+
+fn add_table(m: Model, g: Gguf, name: text, columns: int, rows: int) -> int or mistake
+  let t = get(g.tables, name, none)
+  if not t
+    fail f"`{name}` is missing."
+  if t.columns != columns or t.rows != rows
+    fail f"`{name}` has {t.columns} by {t.rows} weights, and not {columns} by {rows}."
+  push(m.tables, copy(t))
+  if is_packed(t.format)
+    m.packs = true
+  if t.format == Format.f16
+    m.mixes = true
+  return length(m.tables) - 1
+
+# A table with one row, as numbers.
+fn numbers_of(m: Model, g: Gguf, name: text, count: int) -> [number] or mistake
+  return try rows_of(m, g, name, count, 1)
+
+# A table with one column.
+fn column_of(m: Model, g: Gguf, name: text, count: int) -> [number] or mistake
+  return try rows_of(m, g, name, 1, count)
+
+# All of a small table, one row after the other.
+fn rows_of(m: Model, g: Gguf, name: text, columns: int, rows: int) -> [number] or mistake
+  let t = try add_table(m, g, name, columns, rows)
+  let out: [number] = []
+  let row = filled(columns, 0.0)
+  let c = new_cpu(false, false)
+  for r in 0..rows
+    read_row(c, g.file, m.tables[t], r, row)
+    push_all(out, row)
+  pop(m.tables)
+  return out
+
+fn new_talk_of(m: Model, room: int) -> Talk
+  let less = m.each * m.shared
+  let many = m.width * most_words
+  let s = Talk(room=room, cpu=new_cpu(m.packs, m.mixes), scores=filled(m.words, 0.0), word=filled(many, 0.0), normed=filled(many, 0.0), seen=filled(many, 0.0), query=filled(many, 0.0), key=filled(less * most_words, 0.0), value=filled(less * most_words, 0.0), gated=filled(m.inner * most_words, 0.0), upped=filled(m.inner * most_words, 0.0), row=filled(m.width, 0.0), cos=filled(m.each // 2 * most_words, 0.0), sin=filled(m.each // 2 * most_words, 0.0))
+  let most = 0
+  for layer in m.layers
+    let f = layer.flow
+    if f
+      push(s.memories, new_memory(f))
+      push(s.keys, Kept())
+      push(s.values, Kept())
+      most = max(most, needed_width(f))
+      continue
+    push(s.memories, Memory())
+    push(s.keys, Kept(numbers=filled(strips_for(room) * less, 0.0)))
+    push(s.values, Kept(numbers=filled(strips_for(room) * m.shared * strips_for(m.each), 0.0)))
+  s.entered = filled(most * most_words, 0.0)
+  s.flowed = filled(most * most_words, 0.0)
+  return s
+
+# Adds tokens to the conversation, and works out in `s.scores` how well each token fits after the last one. Many go through the layers
+# together, which gives the same bits as one after the other and takes less time. The one to three that are left go alone.
+fn feed(m: Model, s: Talk, tokens: [int])
+  s.guessed = []
+  let from = 0
+  while from < length(tokens)
+    let words = min(most_words, (length(tokens) - from) // group_of_words * group_of_words)
+    if words == 0
+      words = 1
+    feed_some(m, s, tokens, from, words)
+    from += words
+    # The scores take a good part of the time, and only those after the last token matter.
+    if from == length(tokens)
+      score(m, s, words - 1, 1, s.scores)
+
+# Takes one token that is certain and the guesses after it. `s.ahead` gets the scores after each of them, and only the first counts as used.
+fn feed_ahead(m: Model, s: Talk, tokens: [int])
+  let words = length(tokens)
+  feed_some(m, s, tokens, 0, words)
+  if length(s.ahead) < words * m.words
+    s.ahead = filled(words * m.words, 0.0)
+  score(m, s, 0, words, s.ahead)
+  s.used -= words - 1
+  for i in 1..words
+    pop(s.told)
+
+fn feed_some(m: Model, s: Talk, tokens: [int], from: int, words: int)
+  expect(s.used + words <= s.room)
+  let c = s.cpu
+  if not c
+    return
+  let half = m.each // 2
+  for w in 0..words
+    let token = tokens[from + w]
+    expect(token >= 0 and token < m.words)
+    push(s.told, token)
+    read_row(c, m.file, m.tables[m.table], token, s.row)
+    for i in 0..m.width
+      s.word[w * m.width + i] = s.row[i] * m.word_scale
+    for i in 0..half
+      let angle = number(s.used + w) * m.slowness[i]
+      s.cos[w * half + i] = cos(angle)
+      s.sin[w * half + i] = sin(angle)
+  for i, layer in m.layers
+    normalize(s.word, layer.look_norm, m.epsilon, words, s.normed)
+    if layer.flow
+      flow_on(m, s, c, layer, i, words)
+    else
+      look(m, s, c, layer, i, words)
+    add(s.word, s.normed, m.add_scale, m.width * words)
+    normalize(s.word, layer.think_norm, m.epsilon, words, s.normed)
+    think(m, s, c, layer, words)
+    add(s.word, s.normed, m.add_scale, m.width * words)
+  s.used += words
+
+# How well each token fits after some of the words that went through the layers together, from the word `first` on.
+fn score(m: Model, s: Talk, first: int, words: int, out: [number])
+  let c = s.cpu
+  if not c
+    return
+  if first > 0
+    for i in 0..m.width
+      s.word[i] = s.word[first * m.width + i]
+  normalize(s.word, m.out_norm, m.epsilon, words, s.normed)
+  pack(c, s.normed, m.width, words)
+  multiply(c, m.file, m.tables[m.out], s.normed, words, out)
+  if m.score_scale != 1.0
+    for i in 0..m.words * words
+      out[i] *= m.score_scale
+
+# Changes `s.normed` to what each word learns from those before it and from itself.
+fn look(m: Model, s: Talk, c: Cpu, layer: Layer, which: int, words: int)
+  pack(c, s.normed, m.width, words)
+  multiply_and_add(c, m.file, m.tables[layer.query], layer.query_bias, s.normed, words, s.query)
+  multiply_and_add(c, m.file, m.tables[layer.key], layer.key_bias, s.normed, words, s.key)
+  multiply_and_add(c, m.file, m.tables[layer.value], layer.value_bias, s.normed, words, s.value)
+  let h = Heads(heads=m.heads, sharing=m.heads // m.shared, size=m.each, room=strips_for(s.room), count=s.used, words=words, halves=m.halves, scale=m.look_scale)
+  let keys = s.keys[which].numbers
+  let values = s.values[which].numbers
+  remember(h, s.key, s.value, s.cos, s.sin, keys, values)
+  attend(h, s.query, keys, values, s.cos, s.sin, s.seen)
+  pack(c, s.seen, m.width, words)
+  multiply(c, m.file, m.tables[layer.look_out], s.seen, words, s.normed)
+
+# The same as `look`, for a layer that keeps a state.
+fn flow_on(m: Model, s: Talk, c: Cpu, layer: Layer, which: int, words: int)
+  let f = layer.flow
+  if not f
+    return
+  pack(c, s.normed, m.width, words)
+  multiply(c, m.file, m.tables[layer.enter], s.normed, words, s.entered)
+  flow(f, s.memories[which], s.entered, words, s.flowed)
+  normalize(s.flowed, layer.flow_norm, m.epsilon, words, s.entered)
+  pack(c, s.entered, length(layer.flow_norm), words)
+  multiply(c, m.file, m.tables[layer.leave], s.entered, words, s.normed)
+
+fn multiply_and_add(c: Cpu, file: bytes, t: Table, bias: [number], x: [number], words: int, out: [number])
+  multiply(c, file, t, x, words, out)
+  if length(bias) > 0
+    for w in 0..words
+      for i in 0..t.rows
+        out[w * t.rows + i] += bias[i]
+
+fn think(m: Model, s: Talk, c: Cpu, layer: Layer, words: int)
+  pack(c, s.normed, m.width, words)
+  if words == 1
+    multiply_gated(c, m.file, m.tables[layer.gate], m.tables[layer.up], s.normed, s.gated)
+  else
+    multiply(c, m.file, m.tables[layer.gate], s.normed, words, s.gated)
+    multiply(c, m.file, m.tables[layer.up], s.normed, words, s.upped)
+    gate(s.gated, s.upped, m.inner, words)
+  pack(c, s.gated, m.inner, words)
+  multiply(c, m.file, m.tables[layer.down], s.gated, words, s.normed)

@@ -1,0 +1,90 @@
+# noira-neural
+
+Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 290 KB and needs nothing else.
+
+**Status:** the first version. It works and is checked against llama.cpp. With 8 and 4 bits it is mostly faster than llama.cpp built for AVX2, and with 16 bits it reads questions more slowly. Names can still change.
+
+## Try it
+
+Build the program with Noira 0.3.204 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+
+```sh
+noira build main.na --out build/noira-neural
+```
+
+Then get a model, such as [Qwen2.5 0.5B with 8 bits](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf) (676 MB), and ask it something:
+
+```
+$ build/noira-neural chat qwen2.5-0.5b-instruct-q8_0.gguf "Thủ đô của Việt Nam là gì?"
+Thủ đô của Việt Nam là Hà Nội.
+```
+
+Without a question, it asks for one after the other and remembers the conversation. `build/noira-neural --help` lists the rest.
+
+## Use it in a program
+
+Put `libraries/neural` next to your program:
+
+```
+use neural
+
+fn main()
+  let model = try neural.open_model("model.gguf")
+  let talk = neural.new_talk(model, 2048)
+  try neural.ask(model, talk, "What is the capital of Vietnam?")
+  while neural.next_piece(model, talk)
+    write(talk.piece)
+    flush()
+  print("")
+```
+
+`talk.heat = 0.7` makes answers differ, and `talk.seed` chooses which one you get. The comments in [neural.na](libraries/neural/neural.na) describe every function.
+
+## What works
+
+| | |
+|---|---|
+| Files | GGUF, version 2 and 3. The weights stay in the file, and the system only loads what is used |
+| Models | The kinds `llama`, `qwen2` and `granitehybrid`, which mixes Mamba 2 with attention. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M and [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) |
+| Weights | 32 and 16 bits, and 8 and 4 bits as `Q8_0` and `Q4_0` |
+| Tokens | The ways of Qwen 2, SmolLM and Granite 4. Models that cut text in another way, such as Llama 3, are refused for now |
+| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere |
+
+A file that it can't use gets a message that says why.
+
+Next come faster 16-bit models, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
+
+## Is it right?
+
+- **Tokens** are the same as those of llama.cpp for 217,000 tokens of documents, mixed languages, emoji and random characters.
+- **Scores:** for one token with 8-bit or 4-bit weights, the tiny models in `tests` get the scores of llama.cpp to within 0.001%. Over longer texts, rounding makes the two drift apart. With 8 and 4 bits, that was 1 to 5% for Qwen2.5. Both are about equally far from what the 16-bit model says, and with 16 bits they are within 0.1% of each other.
+- **Answers** that always take the best token can therefore take another turn than those of llama.cpp when two words are about equally good.
+- **The same everywhere:** Noira rounds the same way on every system and processor, so the same model, text and seed are meant to give the same answer. A test compares the bits.
+
+## How fast is it?
+
+Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has noira-neural first, then llama.cpp, which was built for AVX2, as most PCs have it. On processors with more than that, such as AVX-512 or AMX, it can be faster than here.
+
+| Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
+|---|---|---|---|---|---|
+| SmolLM2 135M, 8 bits | 80 / 56 | 179 / 148 | 321 / 297 | 1,007 / 1,081 | 246 / 216 |
+| Qwen2.5 0.5B, 8 bits | 25 / 16 | 73 / 45 | 106 / 99 | 377 / 382 | 614 / 740 |
+| Qwen2.5 0.5B, 4 bits | 30 / 25 | 94 / 56 | 135 / 104 | 444 / 383 | 442 / 696 |
+| Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
+| Granite 4.0 H 350M, 8 bits | 33 / 23 | 93 / 64 | 132 / 125 | 476 / 450 | 425 / 441 |
+
+Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
+
+The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
+
+These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself what that saves, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
+
+With `--helper SMALL.gguf`, a smaller model with the same tokens guesses too, which also keeps the answer. Qwen2.5 0.5B helped Qwen2.5 1.5B to write code about 15 to 20% faster, and a story about 10% slower. It is meant for larger models, which weren't tried yet.
+
+### And PyTorch?
+
+PyTorch 2.16, held to AVX2, with Qwen2.5 0.5B as 32-bit numbers, on the same computer: with 4 cores it reads 479 tokens a second and writes 23, and with one core it reads 126 and writes 6. So noira-neural with 8 bits writes three to four times as fast, and PyTorch reads faster. Without that limit, PyTorch uses AVX-512 and more here, and reads much faster still. Its own way to 8 bits reads faster too, but made the model much worse: the surprise over the test's text went from 3.2 to 5.0.
+
+## License
+
+[Apache 2.0](LICENSE). [NOTICES.txt](libraries/neural/NOTICES.txt) has the license of the list of letters, which comes from Unicode. Models have licenses of their own.

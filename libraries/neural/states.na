@@ -1,0 +1,124 @@
+# The math for layers that keep a state instead of all words, as Mamba 2 does. Such a layer has the same work for every new word, however long
+# the text is. Like `cpu.na`, this is for the processor, and another device gets its own.
+#
+# A word becomes numbers in `parts` parts of 32. First each of them is mixed with the same one of the few words before (`tail`). Then each
+# part has a state with `size` rows: it fades, takes in the new word and gives what the word asks for.
+use cpu
+use curves
+
+# How many numbers a part has. Noira works on them together.
+const part_width = 32
+
+# `fade` says how fast each part forgets, `hurry` is added to what the word says about that, and `skip` is how much goes past the state.
+# `mix` has `tail` rows, for the oldest word first.
+record Flow parts=0 size=0 tail=0 fade:[number] hurry:[number] skip:[number] mix:[number] mix_bias:[number]
+
+# `states` has one list for each part, and `recent` the numbers of the last `tail - 1` words.
+record Memory states:[[number]] recent:[number]
+
+fn new_memory(f: Flow) -> Memory
+  let m = Memory(recent=filled((f.tail - 1) * mixed_width(f), 0.0))
+  for i in 0..f.parts
+    push(m.states, filled(f.size * part_width, 0.0))
+  return m
+
+# How many numbers of a word are mixed with those of the words before: the word itself, what goes into the state and what is asked of it.
+fn mixed_width(f: Flow) -> int
+  return f.parts * part_width + 2 * f.size
+
+# How many numbers `flow` needs for each word: one for the gate for each of the word, those that are mixed, and how fast each part moves.
+fn needed_width(f: Flow) -> int
+  return f.parts * part_width + mixed_width(f) + f.parts
+
+# `x` has `needed_width` numbers for each word, and `out` gets `parts * 32`.
+fn flow(f: Flow, m: Memory, x: [number], words: int, out: [number])
+  let wide = f.parts * part_width
+  let all = needed_width(f)
+  let width = mixed_width(f)
+  let parts = f.parts
+  let before = f.tail - 1
+  let line = filled((before + words) * width, 0.0)
+  for i in 0..before * width
+    line[i] = m.recent[i]
+  for w in 0..words
+    let from = w * all + wide
+    let to = (before + w) * width
+    for i in 0..width
+      line[to + i] = x[from + i]
+  let last = words * width
+  for i in 0..before * width
+    m.recent[i] = line[last + i]
+  let mixed = filled(words * width, 0.0)
+  for w in 0..words at once
+    let mine = mix_word(f, line, w * width, width)
+    for i in 0..width
+      mixed[w * width + i] = mine[i]
+  let given: [[number]] = []
+  for i in 0..parts
+    push(given, [])
+  let states = m.states
+  for i in 0..parts at once
+    let state = take states[i]
+    given[i] = part_of_words(f, i, state, x, mixed, words)
+    states[i] = take state
+  for w in 0..words at once
+    let y = filled(wide, 0.0)
+    let gate = filled(wide, 0.0)
+    for p in 0..parts
+      let from_part = given[p]
+      let skip = f.skip[p]
+      for j in 0..part_width
+        y[p * part_width + j] = from_part[w * part_width + j] + mixed[w * width + p * part_width + j] * skip
+    for i in 0..wide
+      gate[i] = x[w * all + i]
+    let mine = gated(gate, y, wide)
+    for i in 0..wide
+      out[w * wide + i] = mine[i]
+
+# One word with the few before it, and then `x * sigmoid(x)`.
+fn mix_word(f: Flow, line: [number], from: int, width: int) -> [number]
+  let sums = filled(width, 0.0)
+  let ones = filled(width, 1.0)
+  for k in 0..f.tail
+    let at = from + k * width
+    let weights = k * width
+    for i in 0..width
+      sums[i] = multiply_add(line[at + i], f.mix[weights + i], sums[i])
+  for i in 0..width
+    sums[i] += f.mix_bias[i]
+  return gated(sums, ones, width)
+
+# All words, one after the other, for one part. The state stays in the fastest cache meanwhile.
+fn part_of_words(f: Flow, which: int, state: [number], x: [number], mixed: [number], words: int) -> [number]
+  let out = filled(words * part_width, 0.0)
+  let now = filled(part_width, 0.0)
+  let all = needed_width(f)
+  let width = mixed_width(f)
+  for w in 0..words
+    let pace = soft_plus(x[(w + 1) * all - f.parts + which] + f.hurry[which])
+    let keep = number(power_of_e(pace * number64(f.fade[which])))
+    for j in 0..part_width
+      now[j] = mixed[w * width + which * part_width + j] * number(pace)
+    let takes = w * width + f.parts * part_width
+    fade_and_take(state, keep, mixed, takes, now, f.size)
+    give(state, mixed, takes + f.size, out, w * part_width, f.size)
+  return out
+
+# ln(1 + e^x)
+fn soft_plus(x: number) -> number64
+  if x > 30.0
+    return number64(x)
+  return short_logarithm(1.0 + power_of_e(number64(x)))
+
+fn fade_and_take(state: [number], keep: number, takes: [number], at: int, now: [number], size: int)
+  for n in 0..size
+    let by = takes[at + n]
+    for j in 0..32
+      state[n * 32 + j] = multiply_add(by, now[j], state[n * 32 + j] * keep)
+
+fn give(state: [number], asks: [number], at: int, out: [number], to: int, size: int)
+  for n in 0..size
+    let by = asks[at + n]
+    for q in 0..4
+      for j in 0..8
+        out[to + q * 8 + j] = multiply_add(by, state[n * 32 + q * 8 + j], out[to + q * 8 + j])

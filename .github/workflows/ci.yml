@@ -1,0 +1,66 @@
+# Runs the tests on every system. The scores of the tiny models have to be the same to the last bit on all of them.
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Noira 0.3.204, which has no release yet, so the last release builds it first.
+  NOIRA_COMMIT: 9ba51db54619a70068a7ca8211210e3b6aea15092785dcdc0261585fc51b268d
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: ubuntu-latest
+            file: noira
+            sha256: 4e0c61e9bb57ca4bacdbac9c8c99243171f86ccc863938be114f39517ddcc2ce
+          - system: windows-latest
+            file: noira.exe
+            sha256: c10fc4b219317530760e13d690c1f08b929f38f2d980ce398274ca44cbc1ed13
+          - system: macos-latest
+            file: noira-mac
+            sha256: 567e562e8ed608d76bf9b3b22b09297afba82330eed1bcb13fe456d1d7c547ea
+    name: test (${{ matrix.system }})
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Noira is private, so this needs the secret NOIRA_TOKEN: a token that can read the contents of that repository and nothing else.
+      - uses: actions/checkout@v7
+        with:
+          repository: Nolygon/Noira
+          ref: ${{ env.NOIRA_COMMIT }}
+          token: ${{ secrets.NOIRA_TOKEN }}
+          persist-credentials: false
+          path: build/source
+      - name: Build Noira 0.3.204
+        env:
+          GH_TOKEN: ${{ secrets.NOIRA_TOKEN }}
+        run: |
+          gh release download compiler-v0.3.59 --repo Nolygon/Noira --pattern "${{ matrix.file }}" --output build/old.exe
+          # Windows has only the first of these, and Macs only the second.
+          sum="sha256sum"; command -v sha256sum > /dev/null || sum="shasum -a 256"
+          echo "${{ matrix.sha256 }}  build/old.exe" | $sum -c -
+          chmod +x build/old.exe
+          cd build/source
+          ../old.exe build compiler/first.na --out ../first.exe
+          ../first.exe build compiler/main.na --out ../noira.exe
+      - run: build/noira.exe test tests.na
+      - run: build/noira.exe test libraries/neural/formats.na
+      - run: build/noira.exe test libraries/neural/curves.na
+      - run: build/noira.exe build main.na --out build/noira-neural.exe
+      - run: build/noira-neural.exe info tests/q8_0.gguf
+      - run: build/noira.exe build compare.na --out build/compare.exe

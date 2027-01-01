@@ -1,0 +1,156 @@
+# A small program to try models with. It answers a question, or shows what the library sees in a model file.
+use neural
+
+fn main()
+  let words = args()
+  if length(words) == 0 or contains(["--help", "-h"], words[0])
+    print(usage())
+    return
+  if words[0] == "--version"
+    print("noira-neural " + neural.version)
+    return
+  if length(words) < 2
+    stop(usage(), 2)
+  let options = options_in(slice(words, 2, length(words))) else problem
+    stop(problem.message, 2)
+  let start = clock()
+  let model = neural.open_model(words[1]) else problem
+    stop(problem.message, 1)
+  let opened = clock() - start
+  if words[0] == "info"
+    info(model)
+  else if words[0] == "tokens"
+    show_tokens(model, options.what)
+  else if words[0] == "scores"
+    show_scores(model, options) else problem
+      stop(problem.message, 1)
+  else if words[0] == "chat" or words[0] == "continue"
+    answer(model, options, words[0] == "chat", opened) else problem
+      stop(problem.message, 1)
+  else
+    stop(f"there is no command `{words[0]}`.\n\n{usage()}", 2)
+
+record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper=""
+
+fn usage() -> text
+  let out = "usage: noira-neural chat MODEL.gguf \"QUESTION\"       answers. Without a question, it asks for one after the other"
+  out += "\n       noira-neural continue MODEL.gguf \"TEXT\"       goes on with a text"
+  out += "\n       noira-neural info MODEL.gguf                  what is in the file"
+  out += "\n       noira-neural tokens MODEL.gguf \"TEXT\"         the tokens of a text"
+  out += "\n       noira-neural scores MODEL.gguf \"TEXT\"         the ten tokens that fit best after a text"
+  out += "\n\n  --heat 0.7    how wild the choice of words is. 0, as without it, always takes the best"
+  out += "\n  --seed 1      another number gives another answer, with --heat"
+  out += "\n  --most 256    how many tokens an answer can have"
+  out += "\n  --room 2048   how many tokens the whole conversation can have"
+  out += "\n  --helper SMALL.gguf   a smaller model with the same tokens, which guesses what this one will say. The answer stays the same"
+  out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
+  out += "\n  --speed       says at the end how long it took"
+  return out
+
+fn stop(message: text, code: int)
+  print_error(message)
+  exit(code)
+
+fn options_in(words: [text]) -> Options or mistake
+  let o = Options()
+  let i = 0
+  while i < length(words)
+    let word = words[i]
+    if word == "--speed"
+      o.speed = true
+    else if word == "--no-guesses"
+      o.guesses = false
+    else if word == "--helper"
+      i += 1
+      if i == length(words)
+        fail "`--helper` needs a model behind it."
+      o.helper = words[i]
+    else if contains(["--heat", "--seed", "--most", "--room"], word)
+      i += 1
+      if i == length(words)
+        fail f"`{word}` needs a number behind it."
+      if word == "--heat"
+        o.heat = try number(words[i])
+      else if word == "--seed"
+        o.seed = try int(words[i])
+      else if word == "--most"
+        o.most = try int(words[i])
+      else
+        o.room = try int(words[i])
+    else if starts_with(word, "--")
+      fail f"there is no option `{word}`."
+    else if o.what != ""
+      fail "put quotes around a text with spaces."
+    else
+      o.what = word
+    i += 1
+  return o
+
+fn info(m: neural.Model)
+  print(f"{m.name}, {m.kind}")
+  print(f"{length(m.layers)} layers, {m.width} numbers for a word, {m.heads} heads that share {m.shared} keys")
+  print(f"{m.words} tokens, up to {m.longest} in a conversation")
+  let sizes: {text: int} = {}
+  for t in m.tables
+    let format = text(t.format)
+    sizes[format] = get(sizes, format, 0) + t.row_bytes * t.rows
+  for format, size in sizes
+    print(f"{format}: {size // 1048576} MB")
+
+fn show_tokens(m: neural.Model, what: text)
+  let out: [text] = []
+  for token in neural.tokens_of(m, what)
+    push(out, text(token))
+  print(join(out, " "))
+
+fn show_scores(m: neural.Model, o: Options) or mistake
+  let talk = neural.new_talk(m, o.room)
+  try neural.tell(m, talk, o.what)
+  for choice in neural.best(talk, 10)
+    print(f"{choice.token} {choice.score}")
+
+fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
+  let talk = neural.new_talk(m, o.room)
+  talk.heat = o.heat
+  talk.seed = o.seed
+  talk.guesses = o.guesses
+  if o.helper != ""
+    try neural.help_with(m, talk, o.helper)
+  talk.most = o.most
+  let what = o.what
+  let asks = what == ""
+  if asks and not chats
+    fail "there is no text to go on with."
+  while true
+    if asks
+      write("> ")
+      flush()
+      what = read_line()
+      if what == ""
+        return
+      what = trim(what)
+      if what == ""
+        continue
+    let start = clock()
+    let before = talk.used
+    if chats
+      try neural.ask(m, talk, what)
+    else
+      try neural.tell(m, talk, what)
+      write(what)
+    let read = clock() - start
+    let count = talk.used - before
+    while neural.next_piece(m, talk)
+      write(talk.piece)
+      flush()
+    print("")
+    if o.speed
+      let took = clock() - start - read
+      print_error(f"opened in {opened // 1000} ms. Read {count} tokens at {speed(count, read)} a second, wrote {talk.said} at {speed(talk.said, took)}.")
+    if not asks
+      return
+
+fn speed(count: int, time: int) -> number
+  if time < 1
+    return 0.0
+  return round(number(count) * 10000000.0 / number(time)) / 10.0

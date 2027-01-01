@@ -1,0 +1,303 @@
+# Turns text into tokens and back. A token is a piece of a word that the model knows by its number. This is the "byte-level BPE" of GPT-2:
+# the text is cut into words, each word begins as single bytes, and then the two neighbours that the model's list of merges
+# names first become one, again and again, until none are left.
+#
+# How text is cut into words differs a little between models. `cut` knows the ways of Qwen 2, of Llama 3 and of SmolLM.
+use gguf
+use neural
+
+# What a character is for `cut`.
+enum Sort letter digit space line_end other
+
+# One character of a text, which begins at byte `at`.
+record Sign at=0 code=0 sort=Sort.other
+
+fn read_tokens(g: Gguf, m: Model) or mistake
+  let maker = get(g.texts, "tokenizer.ggml.model", "")
+  if maker != "gpt2"
+    fail f"its way to make tokens doesn't work yet: `{maker}`. Only `gpt2` does."
+  m.names = try texts_of(g, "tokenizer.ggml.tokens")
+  m.kinds = try ints_of(g, "tokenizer.ggml.token_type")
+  if length(m.names) != length(m.kinds)
+    fail "its tokens are damaged."
+  let way = get(g.texts, "tokenizer.ggml.pre", "")
+  if way == "qwen2"
+    m.cut = Cut.qwen2
+  else if way == "smollm"
+    m.cut = Cut.smollm
+  else if way == "dbrx"
+    m.cut = Cut.llama3
+  else
+    fail f"its way to cut text into words doesn't work yet: `{way}`. `qwen2`, `smollm` and `dbrx` do."
+  for i, name in m.names
+    if not contains(m.ids, name)
+      m.ids[name] = i
+  for i, pair in try texts_of(g, "tokenizer.ggml.merges")
+    m.ranks[pair] = i
+  m.end = get(g.ints, "tokenizer.ggml.eos_token_id", -1)
+  if get(g.ints, "tokenizer.ggml.add_bos_token", 0) == 1
+    m.first = get(g.ints, "tokenizer.ggml.bos_token_id", -1)
+  add_signs(m)
+  let rows = lines(embed("letters.txt"))
+  m.letters = ends_of(rows[0])
+  m.digits = ends_of(rows[1])
+
+# The bytes that can be seen stand for themselves, and the others for the letters from number 256 on.
+fn add_signs(m: Model)
+  let next = 256
+  for b in 0..256
+    let code = b
+    if b < 33 or b > 126 and b < 161 or b == 173
+      code = next
+      next += 1
+    push(m.signs, letter_of(code))
+    m.byte_of[code] = b
+
+# A character below 2048 as text.
+fn letter_of(code: int) -> text
+  if code < 128
+    return from_bytes([code])
+  return from_bytes([192 + code // 64, 128 + code % 64])
+
+# `letters.txt` says how many characters are not letters, then how many are, and so on. This adds them up, so that a character is in when
+# an odd number of these are not above it.
+fn ends_of(row: text) -> [int]
+  let out: [int] = []
+  let sum = 0
+  for word in split(row)
+    sum += int(word) else 0
+    push(out, sum)
+  return out
+
+fn is_inside(ends: [int], code: int) -> bool
+  let low = 0
+  let high = length(ends)
+  while low < high
+    let middle = (low + high) // 2
+    if ends[middle] <= code
+      low = middle + 1
+    else
+      high = middle
+  return low % 2 == 1
+
+fn sort_of(m: Model, code: int) -> Sort
+  if code == 10 or code == 13
+    return Sort.line_end
+  if code >= 9 and code <= 12 or code == 32 or code == 133 or code == 160
+    return Sort.space
+  if code >= 97 and code <= 122 or code >= 65 and code <= 90
+    return Sort.letter
+  if code < 128
+    if code >= 48 and code <= 57
+      return Sort.digit
+    return Sort.other
+  if code == 5760 or code >= 8192 and code <= 8202 or code == 8232 or code == 8233 or code == 8239 or code == 8287 or code == 12288
+    return Sort.space
+  if is_inside(m.letters, code)
+    return Sort.letter
+  if is_inside(m.digits, code)
+    return Sort.digit
+  return Sort.other
+
+# The characters of a text, and one more behind the last. A byte that isn't part of a character counts as one that is no letter.
+fn signs_of(m: Model, what: text) -> [Sign]
+  let out: [Sign] = []
+  let at = 0
+  while at < length(what)
+    let first = what[at]
+    let size = 1
+    let code = first
+    if first >= 240 and first < 248
+      size = 4
+      code = first - 240
+    else if first >= 224 and first < 240
+      size = 3
+      code = first - 224
+    else if first >= 192 and first < 224
+      size = 2
+      code = first - 192
+    else if first >= 128
+      code = 65533
+    if size > 1
+      let good = at + size <= length(what)
+      for i in at + 1..min(at + size, length(what))
+        if what[i] // 64 != 2
+          good = false
+        code = code * 64 + what[i] % 64
+      if not good
+        size = 1
+        code = 65533
+    push(out, Sign(at=at, code=code, sort=sort_of(m, code)))
+    at += size
+  push(out, Sign(at=at, code=-1))
+  return out
+
+# The words of a text, one after the other. Together they are the whole text.
+fn cut(m: Model, what: text) -> [text]
+  let signs = signs_of(m, what)
+  let count = length(signs) - 1
+  let out: [text] = []
+  let at = 0
+  while at < count
+    let end = 0
+    match m.cut
+      Cut.qwen2
+        end = qwen2_end(signs, at, count, 1)
+      Cut.llama3
+        end = qwen2_end(signs, at, count, 3)
+      Cut.smollm
+        end = smollm_end(signs, at, count)
+    push(out, slice(what, signs[at].at, signs[end].at))
+    at = end
+  return out
+
+# Where the characters of this sort end.
+fn run_of(signs: [Sign], at: int, count: int, sort: Sort) -> int
+  while at < count and signs[at].sort == sort
+    at += 1
+  return at
+
+fn is_blank(sort: Sort) -> bool
+  return sort == Sort.space or sort == Sort.line_end
+
+# Where `'s`, `'ll` and the like end, or `at` when there is none.
+fn short_end(signs: [Sign], at: int, count: int, any_case: bool) -> int
+  if signs[at].code != 39 or at + 1 >= count
+    return at
+  let a = signs[at + 1].code
+  let b = 0
+  if at + 2 < count
+    b = signs[at + 2].code
+  if any_case
+    a = small_letter(a)
+    b = small_letter(b)
+  # s, t, m and d, and then re, ve and ll.
+  if a == 115 or a == 116 or a == 109 or a == 100
+    return at + 2
+  if (a == 114 or a == 118) and b == 101 or a == 108 and b == 108
+    return at + 3
+  return at
+
+fn small_letter(code: int) -> int
+  if code >= 65 and code <= 90
+    return code + 32
+  return code
+
+# (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+# With `digits` 3, up to three digits stay together, as `\p{N}{1,3}`.
+fn qwen2_end(signs: [Sign], at: int, count: int, digits: int) -> int
+  let short = short_end(signs, at, count, true)
+  if short > at
+    return short
+  let sort = signs[at].sort
+  if sort == Sort.letter
+    return run_of(signs, at, count, Sort.letter)
+  if sort == Sort.digit
+    return min(run_of(signs, at, count, Sort.digit), at + digits)
+  if sort != Sort.line_end and at + 1 < count and signs[at + 1].sort == Sort.letter
+    return run_of(signs, at + 1, count, Sort.letter)
+  let from = at
+  if signs[at].code == 32
+    from += 1
+  let end = run_of(signs, from, count, Sort.other)
+  if end > from
+    return run_of(signs, end, count, Sort.line_end)
+  end = at
+  let line = -1
+  while end < count and is_blank(signs[end].sort)
+    if signs[end].sort == Sort.line_end
+      line = end
+    end += 1
+  if line >= 0
+    return line + 1
+  return blanks_end(at, end, count)
+
+# Spaces in front of a word leave the last one to it.
+fn blanks_end(at: int, end: int, count: int) -> int
+  if end < count and end > at + 1
+    return end - 1
+  return end
+
+# Every digit is alone, and what is between them is cut with
+# 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
+fn smollm_end(signs: [Sign], at: int, count: int) -> int
+  if signs[at].sort == Sort.digit
+    return at + 1
+  let short = short_end(signs, at, count, false)
+  if short > at
+    return short
+  let from = at
+  if signs[at].code == 32
+    from += 1
+  for sort in [Sort.letter, Sort.other]
+    let end = run_of(signs, from, count, sort)
+    if end > from
+      return end
+  let end = at
+  while end < count and is_blank(signs[end].sort)
+    end += 1
+  # A digit ends the text for this rule.
+  if end < count and signs[end].sort == Sort.digit
+    return end
+  return blanks_end(at, end, count)
+
+# The tokens of a text. Signs such as `<|im_end|>` in it are only letters here, so nobody can end an answer by writing one.
+fn encode(m: Model, what: text) -> [int]
+  let out: [int] = []
+  for word in cut(m, what)
+    encode_word(m, word, out)
+  return out
+
+fn encode_word(m: Model, word: text, out: [int])
+  let parts: [text] = []
+  for i in 0..length(word)
+    push(parts, m.signs[word[i]])
+  let whole = get(m.ids, join(parts, ""), -1)
+  if length(parts) == 1 and whole >= 0
+    push(out, whole)
+    return
+  # The place in the list of merges for each part and the one behind it.
+  let never = length(m.ranks)
+  let ranks: [int] = []
+  for i in 0..length(parts) - 1
+    push(ranks, get(m.ranks, parts[i] + " " + parts[i + 1], never))
+  while length(ranks) > 0
+    let best = 0
+    for i in 0..length(ranks)
+      if ranks[i] < ranks[best]
+        best = i
+    if ranks[best] == never
+      break
+    parts[best] = parts[best] + parts[best + 1]
+    remove(parts, best + 1)
+    remove(ranks, best)
+    if best > 0
+      ranks[best - 1] = get(m.ranks, parts[best - 1] + " " + parts[best], never)
+    if best < length(ranks)
+      ranks[best] = get(m.ranks, parts[best] + " " + parts[best + 1], never)
+  for part in parts
+    let id = get(m.ids, part, -1)
+    if id >= 0
+      push(out, id)
+
+# The bytes of a token. A character can be spread over two tokens, so one alone may not be text yet.
+fn decode(m: Model, id: int) -> text
+  if id < 0 or id >= length(m.names)
+    return ""
+  if m.kinds[id] == 3 or m.kinds[id] == 4
+    return m.names[id]
+  let out: [int] = []
+  let name = m.names[id]
+  let at = 0
+  while at < length(name)
+    let code = name[at]
+    if code >= 192 and at + 1 < length(name)
+      code = (code - 192) * 64 + name[at + 1] - 128
+      at += 1
+    at += 1
+    push(out, get(m.byte_of, code, 63))
+  return from_bytes(out)
+
+# The token with this name, such as `<|im_start|>`, or -1.
+fn token_named(m: Model, name: text) -> int
+  return get(m.ids, name, -1)

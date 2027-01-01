@@ -1,0 +1,105 @@
+# The powers and logarithms that Noira doesn't have. They only add, multiply and divide, so they give the same bits everywhere.
+
+const ln_two: number64 = 0.6931471805599453
+
+# Turns each of the first `count` numbers into e to its power, less 1. Those below -88 count as -88, and those above 88 as 88.
+#
+# This goes from e to the power of x / 256 to that of x in eight steps, and only needs what works for eight numbers at once. Without the 1, the
+# steps keep their precision.
+fn grow(x: [number], count: int)
+  for i in 0..count
+    x[i] = max(-88.0, min(88.0, x[i]))
+  for i in 0..count
+    let r = x[i] * 0.00390625
+    let y1 = r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * (0.008333334 + r * 0.0013888889)))))
+    let y2 = y1 * (2.0 + y1)
+    let y4 = y2 * (2.0 + y2)
+    let y8 = y4 * (2.0 + y4)
+    let y16 = y8 * (2.0 + y8)
+    let y32 = y16 * (2.0 + y16)
+    let y64 = y32 * (2.0 + y32)
+    let y128 = y64 * (2.0 + y64)
+    x[i] = y128 * (2.0 + y128)
+
+# e to the power of `x`. Below -700 it is 0. This is slow, and for what happens once.
+fn long_power_of_e(x: number64) -> number64
+  if x < -700.0
+    return 0.0
+  let n = int(floor(x / ln_two + 0.5))
+  let r = x - number64(n) * ln_two
+  let sum: number64 = 1.0
+  let part: number64 = 1.0
+  for i in 1..20
+    part = part * r / number64(i)
+    sum += part
+  return sum * number64_of_bits(shift_left(n + 1023, 52))
+
+# The logarithm to the base e of a number above 0.
+fn logarithm(x: number64) -> number64
+  let bits = number64_bits(x)
+  let n = shift_right(bits, 52) - 1023
+  let m = number64_of_bits(bit_or(bit_and(bits, 4503599627370495), 4607182418800017408))
+  if m > 1.4142135623730951
+    m = m / 2.0
+    n += 1
+  let y = (m - 1.0) / (m + 1.0)
+  let square = y * y
+  let sum: number64 = 0.0
+  let part = y
+  for i in 0..20
+    sum += part / number64(2 * i + 1)
+    part = part * square
+  return 2.0 * sum + number64(n) * ln_two
+
+# The next two are as good as a `number` needs, and take a tenth of the time.
+fn power_of_e(x: number64) -> number64
+  if x < -700.0
+    return 0.0
+  let n = int(floor(x * 1.4426950408889634 + 0.5))
+  let r = x - number64(n) * ln_two
+  let y = 1.0 + r * (1.0 + r * (0.5 + r * (0.1666666666666667 + r * (0.0416666666666667 + r * (0.0083333333333333 + r * (0.0013888888888889 + r * (0.0001984126984127 + r * (0.0000248015873016 + r * (0.0000027557319224 + r * (0.0000002755731922))))))))))
+  return y * number64_of_bits(shift_left(n + 1023, 52))
+
+fn short_logarithm(x: number64) -> number64
+  let bits = number64_bits(x)
+  let n = shift_right(bits, 52) - 1023
+  let m = number64_of_bits(bit_or(bit_and(bits, 4503599627370495), 4607182418800017408))
+  if m > 1.4142135623730951
+    m = m * 0.5
+    n += 1
+  let y = (m - 1.0) / (m + 1.0)
+  let square = y * y
+  return 2.0 * y * (1.0 + square * (0.3333333333333333 + square * (0.2 + square * (0.1428571428571428 + square * (0.1111111111111111 + square * (0.0909090909090909 + square * (0.0769230769230769 + square * (0.0666666666666667)))))))) + number64(n) * ln_two
+
+fn is_near(a: number64, b: number64) -> bool
+  return abs(a - b) <= abs(b) * 0.0000000000001
+
+fn test_long_curves()
+  expect(is_near(long_power_of_e(1.0), 2.718281828459045))
+  expect(is_near(long_power_of_e(-2.5), 0.0820849986238988))
+  expect(is_near(logarithm(10.0), 2.302585092994046))
+  expect(is_near(logarithm(0.001), -6.907755278982137))
+
+# More than enough for the gates and shares of a model, where 1 is added again.
+fn test_grow()
+  let x = filled(1, 0.0)
+  for i in -870..870
+    let small = number(i) * 0.1
+    x[0] = small
+    grow(x, 1)
+    let right = long_power_of_e(number64(small))
+    if abs(number64(x[0]) + 1.0 - right) > max(right, 1.0) * 0.00003
+      expect(x[0] == number(right))
+  expect(long_power_of_e(-1000.0) == 0.0)
+  let far = [0.0, -1000.0, 1000.0, 88.0]
+  grow(far, 4)
+  expect(far[0] == 0.0)
+  expect(far[1] < -0.999999 and far[1] >= -1.0)
+  expect(far[2] == far[3])
+
+fn test_short_curves()
+  for i in -3000..3000
+    let x = number64(i) * 0.01
+    let right = long_power_of_e(x)
+    expect(abs(power_of_e(x) - right) <= right * 0.00000000001)
+    expect(abs(short_logarithm(1.0 + right) - logarithm(1.0 + right)) <= 0.00000000001)

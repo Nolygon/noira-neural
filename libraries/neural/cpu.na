@@ -1,0 +1,692 @@
+# All the math that a model needs, for the processor. Another device, such as a graphics card, gets a file of its own with the same
+# functions. The layers in `layers.na` only call these, so they stay as they are.
+#
+# Weights with 8 or 4 bits are multiplied as whole numbers. For that, `pack` turns the numbers of a layer into whole numbers with 8 bits
+# first, in blocks of 32 with a scale for each. The sum of a block is exact, so the results are the same on every processor.
+use formats
+use curves
+
+# How many tokens go through the layers together. More of them use each piece of weights more often while it is in the cache.
+const most_words = 128
+
+# How many of them are multiplied with a row of weights together. `multiply` takes one word, or this many, or a multiple of it.
+const group_of_words = 4
+
+# With up to so many words, weights with 8 or 4 bits stay in the order of the file.
+const few_words = 8
+
+# How many rows are multiplied together at most.
+const rows_together = 8
+
+# How many bytes of weights are used for all words before the next ones. They stay in the fastest cache.
+const piece = 16384
+
+# What `pack` makes of the numbers of one word, or of some that are multiplied together. Weights with 8 or 4 bits need whole numbers in
+# `packed`, with a scale for each block and 8 times its sum in `less`. Weights with 16 bits need `mixed`, where the words take turns.
+record Group packed:bytes scales:[number] less:[number] mixed:[number]
+
+# Room to work in. `packs` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word, and gets
+# longer when a table needs it.
+record Cpu packs=false mixes=false groups:[Group] sums:[number]
+
+fn new_cpu(packs: bool, mixes: bool) -> Cpu
+  let c = Cpu(packs=packs, mixes=mixes)
+  for i in 0..most_words // group_of_words
+    push(c.groups, Group())
+  return c
+
+# Each row of the table times the numbers of each word, added up. `pack` comes before, once for
+# all tables with the same `x`. `x` has `words` times as many numbers as the table has columns, one word after the other, and `out` gets the sums of all rows for the first word, then those for the second, and so on. All cores work on it, and
+# read the weights where they are in the file.
+fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number])
+  expect(words == 1 or words <= most_words and words % group_of_words == 0)
+  expect(length(x) >= t.columns * words)
+  expect(length(out) >= t.rows * words)
+  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=words)
+  let from = t.at
+  let rows = t.rows
+  let groups = c.groups
+  let many = rows_in_piece(rows, t.format)
+  let width = many * words
+  let parts = (rows + many - 1) // many
+  if length(c.sums) < parts * width
+    c.sums = filled(parts * width, 0.0)
+  let sums = c.sums
+  for part in 0..parts at once
+    let first = part * many
+    let mine = dot_rows(work, file, from + first * work.size, min(many, rows - first), many, x, groups)
+    for i in 0..width
+      sums[part * width + i] = mine[i]
+  for w in 0..words at once
+    let mine = filled(rows, 0.0)
+    for part in 0..parts
+      let first = part * many
+      let count = min(many, rows - first)
+      let at = part * width + w * count
+      for i in 0..count
+        mine[first + i] = sums[at + i]
+    for r in 0..rows
+      out[w * rows + r] = mine[r]
+
+record Work format=Format.f32 columns=0 size=0 words=0
+
+fn is_packed(format: Format) -> bool
+  return format == Format.q8_0 or format == Format.q4_0
+
+# Each table is cut into about three pieces for each core. With more of them, the cores would share out the weights and the words of the same
+# piece of memory, and wait for each other. 12 rows are four times three, and three times four.
+fn rows_in_piece(rows: int, format: Format) -> int
+  let pieces = core_count() * 3
+  let least = 12
+  if is_packed(format)
+    least = rows_together
+  return (rows + least * pieces - 1) // (least * pieces) * least
+
+# Some rows that follow each other, for all words: item `w * rows + r` is what row `r` gives for word `w`. The
+# last piece of a table can have fewer rows than there is `room` for.
+fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number], groups: [Group]) -> [number]
+  let out = filled(room * work.words, 0.0)
+  match work.format
+    Format.f32
+      for w in 0..work.words
+        for r in 0..rows
+          out[w * rows + r] = dot_f32(file, from + r * work.size, x, w * work.columns, work.columns)
+    Format.f16
+      if work.words == 1
+        one_word_f16(work, file, from, rows, x, out)
+      else
+        many_words_f16(work, file, from, rows, x, groups, out)
+    Format.q8_0, Format.q4_0
+      if work.words == 1
+        one_word_packed(work, file, from, rows, groups[0], out)
+      else
+        if work.words <= few_words
+          few_words_packed(work, file, from, rows, groups, out)
+        else
+          many_words_packed(work, file, from, rows, groups, out)
+  return out
+
+# Four rows together, and then those that are left.
+fn one_word_packed(work: Work, file: bytes, from: int, rows: int, g: Group, out: [number])
+  let blocks = work.columns // 32
+  let sums = filled(4, 0.0)
+  for four in 0..rows // 4
+    let at = from + four * 4 * work.size
+    for i in 0..4
+      sums[i] = 0.0
+    if work.format == Format.q8_0
+      four_rows_q8(file, at, work.size, g.packed, g.scales, blocks, sums)
+    else
+      four_rows_q4(file, at, work.size, g.packed, g.scales, g.less, blocks, sums)
+    for i in 0..4
+      out[four * 4 + i] = sums[i]
+  for r in rows // 4 * 4..rows
+    if work.format == Format.q8_0
+      out[r] = row_q8(file, from + r * work.size, g.packed, g.scales, 0, blocks)
+    else
+      out[r] = row_q4(file, from + r * work.size, g.packed, g.scales, 0, blocks)
+
+# The rows as they are in the file, because putting eight together only pays with more words.
+fn few_words_packed(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
+  let blocks = work.columns // 32
+  let sums = filled(4, 0.0)
+  for r in 0..rows
+    for group in 0..work.words // group_of_words
+      for i in 0..4
+        sums[i] = 0.0
+      if work.format == Format.q8_0
+        row_four_q8(file, from + r * work.size, groups[group].packed, groups[group].scales, 0, blocks, sums)
+      else
+        row_four_q4(file, from + r * work.size, groups[group].packed, groups[group].scales, groups[group].less, 0, blocks, sums)
+      for i in 0..4
+        out[(group * group_of_words + i) * rows + r] = sums[i]
+
+# The weights of eight rows take turns first, in room of their own. The processor can then work out a sum for each row side by side. Long rows
+# go in parts, so that all words find the weights in the fastest cache.
+fn many_words_packed(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
+  let blocks = work.columns // 32
+  let each = work.size // blocks
+  let most = max(1, piece // (each * rows_together))
+  let mix = bytes(min(blocks, most) * each * rows_together)
+  let count = work.words // group_of_words
+  let sums: [Kept] = []
+  for group in 0..count
+    push(sums, Kept(numbers=filled(32, 0.0)))
+  let first = 0
+  while first < rows
+    let many = min(rows_together, rows - first)
+    for s in sums
+      for i in 0..32
+        s.numbers[i] = 0.0
+    let done = 0
+    while done < blocks
+      let some = min(most, blocks - done)
+      let at = from + first * work.size + done * each
+      if work.format == Format.q8_0
+        mix_q8(file, at, work.size, many, some, mix)
+        for group in 0..count
+          four_q8(mix, 0, groups[group].packed, groups[group].scales, done * group_of_words, some, sums[group].numbers)
+      else
+        mix_q4(file, at, work.size, many, some, mix)
+        for group in 0..count
+          four_q4(mix, 0, groups[group].packed, groups[group].scales, groups[group].less, done * group_of_words, some, sums[group].numbers)
+      done += some
+    for group in 0..count
+      for i in 0..group_of_words
+        let to = (group * group_of_words + i) * rows + first
+        for r in 0..many
+          out[to + r] = sums[group].numbers[i * 8 + r]
+    first += many
+
+# A block of eight rows has the scales of all, then four weights of the first row, four of the second and so on, before the next four of the
+# first. When there are fewer rows, the last one is there again. All is written out, because a loop takes four times as long.
+fn mix_q8(raw: bytes, from: int, size: int, rows: int, blocks: int, mix: bytes)
+  for j in 0..8
+    let row = from + min(j, rows - 1) * size
+    for b in 0..blocks
+      let at = row + b * 34 + 2
+      let to = b * 272 + 16 + j * 4
+      put_int16(mix, b * 272 + j * 2, get_int16(raw, at - 2))
+      put_int32(mix, to, get_int32(raw, at))
+      put_int32(mix, to + 32, get_int32(raw, at + 4))
+      put_int32(mix, to + 64, get_int32(raw, at + 8))
+      put_int32(mix, to + 96, get_int32(raw, at + 12))
+      put_int32(mix, to + 128, get_int32(raw, at + 16))
+      put_int32(mix, to + 160, get_int32(raw, at + 20))
+      put_int32(mix, to + 192, get_int32(raw, at + 24))
+      put_int32(mix, to + 224, get_int32(raw, at + 28))
+
+fn mix_q4(raw: bytes, from: int, size: int, rows: int, blocks: int, mix: bytes)
+  for j in 0..8
+    let row = from + min(j, rows - 1) * size
+    for b in 0..blocks
+      let at = row + b * 18 + 2
+      let to = b * 144 + 16 + j * 4
+      put_int16(mix, b * 144 + j * 2, get_int16(raw, at - 2))
+      put_int32(mix, to, get_int32(raw, at))
+      put_int32(mix, to + 32, get_int32(raw, at + 4))
+      put_int32(mix, to + 64, get_int32(raw, at + 8))
+      put_int32(mix, to + 96, get_int32(raw, at + 12))
+
+fn one_word_f16(work: Work, file: bytes, from: int, rows: int, x: [number], out: [number])
+  let eights = work.columns // 8
+  let sums = filled(32, 0.0)
+  let first = 0
+  while first < rows
+    for i in 0..32
+      sums[i] = 0.0
+    let last = rows - 1
+    let at = from + first * work.size
+    four_rows_f16(file, at, from + min(first + 1, last) * work.size, from + min(first + 2, last) * work.size, from + min(first + 3, last) * work.size, x, eights, sums)
+    for r in 0..min(4, rows - first)
+      out[first + r] = all_eight(sums, r * 8) + rest_f16(file, at + r * work.size, x, 0, eights * 8, work.columns)
+    first += 4
+
+fn many_words_f16(work: Work, file: bytes, from: int, rows: int, x: [number], groups: [Group], out: [number])
+  let words = work.words
+  let eights = work.columns // 8
+  let sums = filled(96, 0.0)
+  let first = 0
+  while first < rows
+    let last = rows - 1
+    let at = from + first * work.size
+    for group in 0..words // group_of_words
+      let w = group * group_of_words
+      for i in 0..96
+        sums[i] = 0.0
+      three_rows_f16(file, at, from + min(first + 1, last) * work.size, from + min(first + 2, last) * work.size, groups[group].mixed, eights, sums)
+      for r in 0..min(3, rows - first)
+        for i in 0..group_of_words
+          out[(w + i) * rows + first + r] = all_eight(sums, r * 32 + i * 8) + rest_f16(file, at + r * work.size, x, (w + i) * work.columns, eights * 8, work.columns)
+    first += 3
+
+# The weights after the last eight.
+fn rest_f16(raw: bytes, at: int, x: [number], x_at: int, first: int, columns: int) -> number
+  let rest = 0.0
+  for i in first..columns
+    rest += get_number16(raw, at + i * 2) * x[x_at + i]
+  return rest
+
+# `x * sigmoid(x) * by`, the gate between the two halves of the thinking part of a layer.
+fn gate(x: [number], by: [number], width: int, words: int)
+  for w in 0..words at once
+    let g = filled(width, 0.0)
+    let u = filled(width, 0.0)
+    for i in 0..width
+      g[i] = x[w * width + i]
+    for i in 0..width
+      u[i] = by[w * width + i]
+    let mine = gated(g, u, width)
+    for i in 0..width
+      x[w * width + i] = mine[i]
+
+fn gated(x: [number], by: [number], count: int) -> [number]
+  let out = filled(count, 0.0)
+  for i in 0..count
+    out[i] = x[i] * -1.0
+  grow(out, count)
+  for i in 0..count
+    out[i] = x[i] / (2.0 + out[i]) * by[i]
+  return out
+
+# Both tables of the gate with one word: `out[r]` is `g * sigmoid(g) * u`, where row `r` of the first table gives `g`, and that of the second
+# gives `u`. Doing all of it together saves sharing the work three times.
+fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out: [number])
+  expect(length(x) >= gate.columns and gate.columns == up.columns)
+  expect(length(out) >= gate.rows and gate.rows == up.rows)
+  let groups = c.groups
+  let work = Work(format=gate.format, columns=gate.columns, size=gate.row_bytes, words=1)
+  let up_work = Work(format=up.format, columns=up.columns, size=up.row_bytes, words=1)
+  let from = gate.at
+  let up_from = up.at
+  let rows = gate.rows
+  let many = rows_in_piece(rows, gate.format)
+  let parts = (rows + many - 1) // many
+  if length(c.sums) < parts * many
+    c.sums = filled(parts * many, 0.0)
+  let sums = c.sums
+  for part in 0..parts at once
+    let first = part * many
+    let count = min(many, rows - first)
+    let g = dot_rows(work, file, from + first * work.size, count, many, x, groups)
+    let u = dot_rows(up_work, file, up_from + first * up_work.size, count, many, x, groups)
+    let both = gated(g, u, many)
+    for i in 0..many
+      sums[part * many + i] = both[i]
+  for r in 0..rows
+    out[r] = sums[r]
+
+# One row of a table as numbers.
+fn read_row(c: Cpu, file: bytes, t: Table, row: int, out: [number])
+  expect(row >= 0 and row < t.rows)
+  unpack(t.format, file, t.at + row * t.row_bytes, t.columns, out)
+
+# Four sums side by side, because the processor can work on them at the same time.
+fn dot_f32(raw: bytes, at: int, b: [number], b_at: int, count: int) -> number
+  let s0 = 0.0
+  let s1 = 0.0
+  let s2 = 0.0
+  let s3 = 0.0
+  let fours = count // 4
+  for i in 0..fours
+    let from = at + i * 16
+    s0 += get_number(raw, from) * b[b_at + i * 4]
+    s1 += get_number(raw, from + 4) * b[b_at + i * 4 + 1]
+    s2 += get_number(raw, from + 8) * b[b_at + i * 4 + 2]
+    s3 += get_number(raw, from + 12) * b[b_at + i * 4 + 3]
+  for i in fours * 4..count
+    s0 += get_number(raw, at + i * 4) * b[b_at + i]
+  return s0 + s1 + (s2 + s3)
+
+# Turns `x` into whole numbers from -127 to 127. The largest of each 32 becomes 127 or -127. This rounds in the same way as llama.cpp, which keeps
+# each scale in 16 bits, so that the results of both can be compared.
+#
+# The blocks of a single word follow each other. With more words, each four take turns: the first block of each, then the second block of
+# each. For weights with 16 bits, they take turns with eight numbers each.
+fn pack(c: Cpu, x: [number], columns: int, words: int)
+  let groups = c.groups
+  let packs = c.packs
+  if words == 1
+    if packs
+      groups[0] = pack_group(x, 0, columns, 1, true, false)
+    return
+  let mixes = c.mixes
+  for g in 0..words // group_of_words at once
+    groups[g] = pack_group(x, g * group_of_words * columns, columns, group_of_words, packs, mixes)
+
+fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes: bool) -> Group
+  let g = Group()
+  if mixes
+    g.mixed = filled(columns // 8 * words * 8, 0.0)
+    for b in 0..columns // 8
+      for w in 0..words
+        let to = (b * words + w) * 8
+        let from = at + w * columns + b * 8
+        for i in 0..8
+          g.mixed[to + i] = x[from + i]
+  if packs
+    let blocks = columns // 32
+    g.packed = bytes(blocks * words * 32)
+    g.scales = filled(blocks * words, 0.0)
+    g.less = filled(blocks * words, 0.0)
+    for w in 0..words
+      for b in 0..blocks
+        pack_block(g, x, at + w * columns + b * 32, b * words + w)
+  return g
+
+fn pack_block(g: Group, x: [number], at: int, to: int)
+  let most = 0.0
+  for i in 0..32
+    most = max(most, abs(x[at + i]))
+  let scale = most / 127.0
+  let by = 0.0
+  if scale > 0.0
+    by = 1.0 / scale
+  let packed = g.packed
+  let first = to * 32
+  let sum = 0
+  # A number this large has no room for a fraction, so adding it rounds to the nearest whole number, and to the even one for a half.
+  for i in 0..32
+    let whole = int(x[at + i] * by + 12582912.0 - 12582912.0)
+    put_byte(packed, first + i, bit_and(whole, 255))
+    sum += whole
+  g.scales[to] = with_16_bits(scale)
+  g.less[to] = number(sum * 8)
+
+# The loops below are written for the processor: Noira works on all products of a block together. A row has one sum, and adds the whole block to
+# it each time, so a word gets the same bits alone and with others. `noira check main.na --speed neural` says when a change makes one slow.
+#
+# Eight mixed rows with four words, whose blocks take turns. Row `r` and word `t` have the sum `t * 8 + r`.
+fn four_q8(rows: bytes, from: int, packed: bytes, scales: [number], packed_at: int, blocks: int, sums: [number])
+  let first = packed_at * 32
+  for b in 0..blocks
+    let at = from + b * 272
+    for t in 0..4
+      let by = scales[packed_at + b * 4 + t]
+      let token = first + b * 128 + t * 32
+      for j in 0..8
+        let sum = 0
+        for i in 0..8
+          let a = at + 16 + i * 32 + j * 4
+          let c = token + i * 4
+          sum += (bit_xor(get_byte(rows, a), 128) - 128) * (bit_xor(get_byte(packed, c), 128) - 128) + (bit_xor(get_byte(rows, a + 1), 128) - 128) * (bit_xor(get_byte(packed, c + 1), 128) - 128) + (bit_xor(get_byte(rows, a + 2), 128) - 128) * (bit_xor(get_byte(packed, c + 2), 128) - 128) + (bit_xor(get_byte(rows, a + 3), 128) - 128) * (bit_xor(get_byte(packed, c + 3), 128) - 128)
+        sums[t * 8 + j] = multiply_add(get_number16(rows, at + j * 2) * by, number(sum), sums[t * 8 + j])
+
+# With 4 bits, 8 isn't taken away from each weight, but `less` from the sum.
+fn four_q4(rows: bytes, from: int, packed: bytes, scales: [number], less: [number], packed_at: int, blocks: int, sums: [number])
+  let first = packed_at * 32
+  for b in 0..blocks
+    let at = from + b * 144
+    for t in 0..4
+      let by = scales[packed_at + b * 4 + t]
+      let low = less[packed_at + b * 4 + t]
+      let token = first + b * 128 + t * 32
+      for j in 0..8
+        let sum = 0
+        for i in 0..4
+          let a = at + 16 + i * 32 + j * 4
+          let c = token + i * 4
+          sum += bit_and(get_byte(rows, a), 15) * (bit_xor(get_byte(packed, c), 128) - 128) + bit_and(get_byte(rows, a + 1), 15) * (bit_xor(get_byte(packed, c + 1), 128) - 128) + bit_and(get_byte(rows, a + 2), 15) * (bit_xor(get_byte(packed, c + 2), 128) - 128) + bit_and(get_byte(rows, a + 3), 15) * (bit_xor(get_byte(packed, c + 3), 128) - 128)
+          sum += shift_right(get_byte(rows, a), 4) * (bit_xor(get_byte(packed, c + 16), 128) - 128) + shift_right(get_byte(rows, a + 1), 4) * (bit_xor(get_byte(packed, c + 17), 128) - 128) + shift_right(get_byte(rows, a + 2), 4) * (bit_xor(get_byte(packed, c + 18), 128) - 128) + shift_right(get_byte(rows, a + 3), 4) * (bit_xor(get_byte(packed, c + 19), 128) - 128)
+        sums[t * 8 + j] = multiply_add(get_number16(rows, at + j * 2) * by, number(sum) - low, sums[t * 8 + j])
+
+# Rows as they are in the file: four of them, each `wide` bytes behind the last one, with one word.
+fn four_rows_q8(raw: bytes, from: int, wide: int, packed: bytes, scales: [number], blocks: int, sums: [number])
+  for b in 0..blocks
+    let at = from + b * 34
+    for t in 0..4
+      let row = at + t * wide
+      let sum = 0
+      for i in 0..32
+        sum += (bit_xor(get_byte(raw, row + 2 + i), 128) - 128) * (bit_xor(get_byte(packed, b * 32 + i), 128) - 128)
+      sums[t] = multiply_add(get_number16(raw, row) * scales[b], number(sum), sums[t])
+
+fn four_rows_q4(raw: bytes, from: int, wide: int, packed: bytes, scales: [number], less: [number], blocks: int, sums: [number])
+  for b in 0..blocks
+    let at = from + b * 18
+    for t in 0..4
+      let row = at + t * wide
+      let sum = 0
+      for i in 0..16
+        let one = get_byte(raw, row + 2 + i)
+        sum += bit_and(one, 15) * (bit_xor(get_byte(packed, b * 32 + i), 128) - 128) + shift_right(one, 4) * (bit_xor(get_byte(packed, b * 32 + 16 + i), 128) - 128)
+      sums[t] = multiply_add(get_number16(raw, row) * scales[b], number(sum) - less[b], sums[t])
+
+# One row with four words, and then with one.
+fn row_four_q8(raw: bytes, from: int, packed: bytes, scales: [number], packed_at: int, blocks: int, sums: [number])
+  let first = packed_at * 32
+  for b in 0..blocks
+    let at = from + b * 34
+    let scale = get_number16(raw, at)
+    for t in 0..4
+      let token = first + b * 128 + t * 32
+      let sum = 0
+      for i in 0..32
+        sum += (bit_xor(get_byte(raw, at + 2 + i), 128) - 128) * (bit_xor(get_byte(packed, token + i), 128) - 128)
+      sums[t] = multiply_add(scale * scales[packed_at + b * 4 + t], number(sum), sums[t])
+
+fn row_four_q4(raw: bytes, from: int, packed: bytes, scales: [number], less: [number], packed_at: int, blocks: int, sums: [number])
+  let first = packed_at * 32
+  for b in 0..blocks
+    let at = from + b * 18
+    let scale = get_number16(raw, at)
+    for t in 0..4
+      let token = first + b * 128 + t * 32
+      let sum = 0
+      for i in 0..16
+        let one = get_byte(raw, at + 2 + i)
+        sum += bit_and(one, 15) * (bit_xor(get_byte(packed, token + i), 128) - 128) + shift_right(one, 4) * (bit_xor(get_byte(packed, token + 16 + i), 128) - 128)
+      sums[t] = multiply_add(scale * scales[packed_at + b * 4 + t], number(sum) - less[packed_at + b * 4 + t], sums[t])
+
+fn row_q8(raw: bytes, from: int, packed: bytes, scales: [number], packed_at: int, blocks: int) -> number
+  let first = packed_at * 32
+  let sum = 0.0
+  for b in 0..blocks
+    let at = from + b * 34
+    sum = multiply_add(get_number16(raw, at) * scales[packed_at + b], number(block_q8(raw, at + 2, packed, first + b * 32)), sum)
+  return sum
+
+fn block_q8(raw: bytes, at: int, packed: bytes, from: int) -> int
+  let sum = 0
+  for i in 0..32
+    sum += (bit_xor(get_byte(raw, at + i), 128) - 128) * (bit_xor(get_byte(packed, from + i), 128) - 128)
+  return sum
+
+fn row_q4(raw: bytes, from: int, packed: bytes, scales: [number], packed_at: int, blocks: int) -> number
+  let first = packed_at * 32
+  let sum = 0.0
+  for b in 0..blocks
+    let at = from + b * 18
+    sum = multiply_add(get_number16(raw, at) * scales[packed_at + b], number(block_q4(raw, at + 2, packed, first + b * 32)), sum)
+  return sum
+
+fn block_q4(raw: bytes, at: int, packed: bytes, from: int) -> int
+  let sum = 0
+  for i in 0..16
+    let one = get_byte(raw, at + i)
+    sum += (bit_and(one, 15) - 8) * (bit_xor(get_byte(packed, from + i), 128) - 128) + (shift_right(one, 4) - 8) * (bit_xor(get_byte(packed, from + 16 + i), 128) - 128)
+  return sum
+
+# Three rows and four words, and then four rows and one word. A word has eight sums for each row.
+fn three_rows_f16(raw: bytes, from0: int, from1: int, from2: int, x: [number], count: int, sums: [number])
+  for b in 0..count
+    for t in 0..4
+      for j in 0..8
+        sums[0 + t * 8 + j] = multiply_add(get_number16(raw, from0 + b * 16 + j * 2), x[b * 32 + t * 8 + j], sums[0 + t * 8 + j])
+        sums[32 + t * 8 + j] = multiply_add(get_number16(raw, from1 + b * 16 + j * 2), x[b * 32 + t * 8 + j], sums[32 + t * 8 + j])
+        sums[64 + t * 8 + j] = multiply_add(get_number16(raw, from2 + b * 16 + j * 2), x[b * 32 + t * 8 + j], sums[64 + t * 8 + j])
+
+fn four_rows_f16(raw: bytes, from0: int, from1: int, from2: int, from3: int, x: [number], count: int, sums: [number])
+  for b in 0..count
+    for j in 0..8
+      sums[0 + j] = multiply_add(get_number16(raw, from0 + b * 16 + j * 2), x[b * 8 + j], sums[0 + j])
+      sums[8 + j] = multiply_add(get_number16(raw, from1 + b * 16 + j * 2), x[b * 8 + j], sums[8 + j])
+      sums[16 + j] = multiply_add(get_number16(raw, from2 + b * 16 + j * 2), x[b * 8 + j], sums[16 + j])
+      sums[24 + j] = multiply_add(get_number16(raw, from3 + b * 16 + j * 2), x[b * 8 + j], sums[24 + j])
+
+# Eight sums from `at` on.
+fn all_eight(sums: [number], at: int) -> number
+  return sums[at] + sums[at + 1] + (sums[at + 2] + sums[at + 3]) + (sums[at + 4] + sums[at + 5] + (sums[at + 6] + sums[at + 7]))
+
+# `into[i] += x[i] * by` for the numbers of all words.
+fn add(into: [number], x: [number], by: number, count: int)
+  for i in 0..count
+    into[i] += x[i] * by
+
+# Scales the numbers of each word so that the mean of their squares is 1, and then each number by its weight.
+fn normalize(x: [number], weights: [number], epsilon: number, words: int, out: [number])
+  let width = length(weights)
+  for w in 0..words at once
+    let by = scale_of(x, w * width, width, epsilon)
+    for i in 0..width
+      out[w * width + i] = x[w * width + i] * by * weights[i]
+
+fn scale_of(x: [number], from: int, width: int, epsilon: number) -> number
+  let sum: number64 = 0.0
+  for i in 0..width
+    sum += number64(x[from + i] * x[from + i])
+  return 1.0 / sqrt(number(sum / number64(width)) + epsilon)
+
+# Turns numbers into shares that add up to 1. Larger ones get much more.
+fn shares(x: [number], count: int)
+  let most = x[0]
+  for i in 0..count
+    most = max(most, x[i])
+  let sum: number64 = 0.0
+  for i in 0..count
+    x[i] = most - x[i]
+  grow(x, count)
+  for i in 0..count
+    x[i] = 1.0 / (1.0 + x[i])
+  for i in 0..count
+    sum += number64(x[i])
+  let by = number(1.0 / sum)
+  for i in 0..count
+    x[i] *= by
+
+# Turns pairs of numbers of a head by an angle that depends on the place of the word. That is how a model knows the order of words. With
+# `halves`, a pair is a number of the first half and one of the second, and otherwise two that are next to each other.
+fn turn(x: [number], at: int, size: int, halves: bool, cosines: [number], sines: [number], angles_at: int)
+  let half = size // 2
+  if halves
+    for i in 0..half
+      let left = x[at + i]
+      let right = x[at + half + i]
+      x[at + i] = left * cosines[angles_at + i] - right * sines[angles_at + i]
+      x[at + half + i] = left * sines[angles_at + i] + right * cosines[angles_at + i]
+    return
+  for i in 0..half
+    let left = x[at + 2 * i]
+    let right = x[at + 2 * i + 1]
+    x[at + 2 * i] = left * cosines[angles_at + i] - right * sines[angles_at + i]
+    x[at + 2 * i + 1] = left * sines[angles_at + i] + right * cosines[angles_at + i]
+
+# What a head of a model looks like. `count` is how many words there were before these, and `room` how many there can be, which is a
+# multiple of `strip`. `sharing` heads have the same keys. `scale` keeps what they find small.
+record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0 halves=false scale=1.0
+
+# What is remembered of each word lies in strips, 16 numbers wide. For the keys, a strip has 16 words: the first number of each, then the
+# second of each. For the values, it has 16 numbers of a head: those of the first word, then those of the second. So the processor can work on
+# `panel` words with a strip at a time and keep all sums in registers.
+const strip = 16
+const panel = 5
+
+# How many words of the values go through that together. They stay in the fastest cache.
+const deep = 128
+
+# The next multiple of `strip`.
+fn strips_for(count: int) -> int
+  return (count + strip - 1) // strip * strip
+
+# Turns the keys of new words, and remembers them and the values.
+fn remember(h: Heads, key: [number], value: [number], cosines: [number], sines: [number], keys: [number], values: [number])
+  let shared = h.heads // h.sharing
+  let size = h.size
+  for w in 0..h.words
+    let word = h.count + w
+    for head in 0..shared
+      let from = (w * shared + head) * size
+      turn(key, from, size, h.halves, cosines, sines, w * (size // 2))
+      let at = head * size * h.room
+      let to = at + word // strip * strip * size + word % strip
+      for d in 0..size
+        keys[to + d * strip] = key[from + d]
+      for d in 0..size
+        values[(head * strips_for(size) + d // strip * strip) * h.room + word * strip + d % strip] = value[from + d]
+
+# What each word learns from those before it and from itself, for each head. The keys are turned already, and the queries not.
+fn attend(h: Heads, queries: [number], keys: [number], values: [number], cosines: [number], sines: [number], out: [number])
+  let width = h.heads * h.size
+  let size = h.size
+  let heads = h.heads
+  let words = h.words
+  let parts: [[number]] = []
+  for i in 0..(words + panel - 1) // panel * heads
+    push(parts, [])
+  # Each round is one head for some words.
+  for i in 0..length(parts) at once
+    parts[i] = one_head(h, i // heads * panel, i % heads, queries, keys, values, cosines, sines)
+  for i in 0..length(parts)
+    let first = i // heads * panel
+    let part = parts[i]
+    for w in first..min(first + panel, words)
+      let to = w * width + i % heads * size
+      let from = (w - first) * size
+      for d in 0..size
+        out[to + d] = part[from + d]
+
+# For up to `panel` words, from the word `first` on.
+fn one_head(h: Heads, first: int, head: int, queries: [number], keys: [number], values: [number], cosines: [number], sines: [number]) -> [number]
+  let size = h.size
+  let many = min(panel, h.words - first)
+  # One word alone doesn't need room for others.
+  let side = panel
+  if h.words == 1
+    side = 1
+  let scale = h.scale
+  let query = filled(size, 0.0)
+  let asked = filled(size * side, 0.0)
+  for w in 0..many
+    let from = (first + w) * h.heads * size + head * size
+    for d in 0..size
+      query[d] = queries[from + d] * scale
+    turn(query, 0, size, h.halves, cosines, sines, (first + w) * (size // 2))
+    for d in 0..size
+      asked[d * side + w] = query[d]
+  let count = h.count + first + many
+  let strips = (count + strip - 1) // strip
+  let at = head // h.sharing * size * h.room
+  let tiles = filled(strips * strip * side, 0.0)
+  for s in 0..strips
+    if side == 1
+      one_strip(asked, 0, keys, at + s * strip * size, tiles, s * strip, size)
+    else
+      five_strips(asked, 0, keys, at + s * strip * size, tiles, s * strip * panel, size)
+  let scores = filled(strips * strip, 0.0)
+  # A word doesn't look at those after it, so they keep a share of 0.
+  let given = filled(count * side, 0.0)
+  for w in 0..many
+    for s in 0..strips
+      let from = (s * side + w) * strip
+      let to = s * strip
+      for i in 0..strip
+        scores[to + i] = tiles[from + i]
+    let own = h.count + first + w + 1
+    shares(scores, own)
+    for i in 0..own
+      given[i * side + w] = scores[i]
+  let parts = strips_for(size) // strip
+  let sums = filled(parts * strip * side, 0.0)
+  let done = 0
+  while done < count
+    let some = min(deep, count - done)
+    for s in 0..parts
+      let from = (head // h.sharing * parts + s) * strip * h.room + done * strip
+      if side == 1
+        one_strip(given, done, values, from, sums, s * strip, some)
+      else
+        five_strips(given, done * panel, values, from, sums, s * strip * panel, some)
+    done += some
+  let out = filled(size * panel, 0.0)
+  for w in 0..many
+    for d in 0..size
+      out[w * size + d] = sums[(d // strip * side + w) * strip + d % strip]
+  return out
+
+# Five rows of 16 sums. Each step has a number for each row, which is multiplied with 16 numbers of the strip. Noira keeps all sums in
+# registers, and each sum is added up in the order of the steps.
+fn five_strips(a: [number], a_at: int, b: [number], b_at: int, tiles: [number], tile: int, steps: int)
+  for k in 0..steps
+    for r in 0..5
+      let by = a[a_at + k * 5 + r]
+      for c in 0..2
+        for j in 0..8
+          tiles[tile + r * 16 + c * 8 + j] = multiply_add(by, b[b_at + k * 16 + c * 8 + j], tiles[tile + r * 16 + c * 8 + j])
+
+# The same for one row.
+fn one_strip(a: [number], a_at: int, b: [number], b_at: int, tiles: [number], tile: int, steps: int)
+  for k in 0..steps
+    let by = a[a_at + k]
+    for c in 0..2
+      for j in 0..8
+        tiles[tile + c * 8 + j] = multiply_add(by, b[b_at + k * 16 + c * 8 + j], tiles[tile + c * 8 + j])

@@ -2,11 +2,11 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 290 KB and needs nothing else.
 
-**Status:** the first version. It works and is checked against llama.cpp. With 8 and 4 bits it is mostly faster than llama.cpp built for AVX2, and with 16 bits it reads questions more slowly. Names can still change.
+**Status:** the first version. It works and is checked against llama.cpp. With 8 and 4 bits it is faster than llama.cpp built for AVX2, and with 16 bits it reads questions more slowly. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.204 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.205 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -67,11 +67,11 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 
 | Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
 |---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 80 / 56 | 179 / 148 | 321 / 297 | 1,007 / 1,081 | 246 / 216 |
-| Qwen2.5 0.5B, 8 bits | 25 / 16 | 73 / 45 | 106 / 99 | 377 / 382 | 614 / 740 |
-| Qwen2.5 0.5B, 4 bits | 30 / 25 | 94 / 56 | 135 / 104 | 444 / 383 | 442 / 696 |
+| SmolLM2 135M, 8 bits | 86 / 57 | 227 / 187 | 380 / 313 | 1,186 / 1,134 | 244 / 216 |
+| Qwen2.5 0.5B, 8 bits | 25 / 18 | 75 / 50 | 133 / 103 | 445 / 387 | 610 / 740 |
+| Qwen2.5 0.5B, 4 bits | 29 / 25 | 91 / 63 | 186 / 108 | 596 / 405 | 438 / 697 |
 | Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
-| Granite 4.0 H 350M, 8 bits | 33 / 23 | 93 / 64 | 132 / 125 | 476 / 450 | 425 / 441 |
+| Granite 4.0 H 350M, 8 bits | 32 / 24 | 90 / 64 | 150 / 120 | 536 / 454 | 423 / 441 |
 
 Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
 
@@ -83,7 +83,15 @@ With `--helper SMALL.gguf`, a smaller model with the same tokens guesses too, wh
 
 ### And PyTorch?
 
-PyTorch 2.16, held to AVX2, with Qwen2.5 0.5B as 32-bit numbers, on the same computer: with 4 cores it reads 479 tokens a second and writes 23, and with one core it reads 126 and writes 6. So noira-neural with 8 bits writes three to four times as fast, and PyTorch reads faster. Without that limit, PyTorch uses AVX-512 and more here, and reads much faster still. Its own way to 8 bits reads faster too, but made the model much worse: the surprise over the test's text went from 3.2 to 5.0.
+PyTorch 2.16 ran Qwen2.5 0.5B as 32-bit numbers on the same computer, held to AVX2:
+
+| | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores |
+|---|---|---|---|---|
+| noira-neural, 4 bits | 29 | 91 | 186 | 596 |
+| noira-neural, 8 bits | 25 | 75 | 133 | 445 |
+| PyTorch, 32 bits | 8 | 24 | 137 | 515 |
+
+So PyTorch still reads faster than 8 bits with 4 cores. Without that limit, it uses AVX-512 and more here, and reads much faster still. Its own way to 8 bits reads faster too, but made the model much worse: the surprise over the test's text went from 3.2 to 5.0.
 
 ## License
 

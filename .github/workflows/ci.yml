@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  # Noira 0.3.204, which has no release yet, so the last release builds it first.
-  NOIRA_COMMIT: 9ba51db54619a70068a7ca8211210e3b6aea15092785dcdc0261585fc51b268d
+  # Noira 0.3.205, which has no release yet, so the last release builds it first.
+  NOIRA_COMMIT: 486429211f1538445665224c7f440d9748a046ae7a971f3f04fa2aa907a0a61f
 
 defaults:
   run:
@@ -38,17 +38,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      # Noira is private, so this needs the secret NOIRA_TOKEN: a token that can read the contents of that repository and nothing else.
+      # Noira is private, so this needs the secret NOLYGON_READ: a token that can only read the contents of repositories.
       - uses: actions/checkout@v7
         with:
           repository: Nolygon/Noira
           ref: ${{ env.NOIRA_COMMIT }}
-          token: ${{ secrets.NOIRA_TOKEN }}
+          token: ${{ secrets.NOLYGON_READ }}
           persist-credentials: false
           path: build/source
-      - name: Build Noira 0.3.204
+      - name: Build Noira 0.3.205
         env:
-          GH_TOKEN: ${{ secrets.NOIRA_TOKEN }}
+          GH_TOKEN: ${{ secrets.NOLYGON_READ }}
         run: |
           gh release download compiler-v0.3.59 --repo Nolygon/Noira --pattern "${{ matrix.file }}" --output build/old.exe
           # Windows has only the first of these, and Macs only the second.

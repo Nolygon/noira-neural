@@ -172,14 +172,12 @@ fn new_talk_of(m: Model, room: int) -> Talk
   return s
 
 # Adds tokens to the conversation, and works out in `s.scores` how well each token fits after the last one. Many go through the layers
-# together, which gives the same bits as one after the other and takes less time. The one to three that are left go alone.
+# together, which gives the same bits as one after the other and takes less time.
 fn feed(m: Model, s: Talk, tokens: [int])
   s.guessed = []
   let from = 0
   while from < length(tokens)
-    let words = min(most_words, (length(tokens) - from) // group_of_words * group_of_words)
-    if words == 0
-      words = 1
+    let words = min(most_words, length(tokens) - from)
     feed_some(m, s, tokens, from, words)
     from += words
     # The scores take a good part of the time, and only those after the last token matter.

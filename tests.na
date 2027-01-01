@@ -88,6 +88,12 @@ fn test_together()
     for token in tokens
       try neural.tell_tokens(model, alone, [token])
     expect(together.scores == alone.scores)
+    # However many are left for the last group.
+    for first in 1..9
+      let parts = neural.new_talk(model, 0)
+      try neural.tell_tokens(model, parts, slice(tokens, 0, first))
+      try neural.tell_tokens(model, parts, slice(tokens, first, length(tokens)))
+      expect(parts.scores == alone.scores)
 
 # A second question goes on after the first, and all pieces together are what the tokens say.
 fn test_chat()

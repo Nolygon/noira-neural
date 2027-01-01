@@ -9,7 +9,8 @@ use curves
 # How many tokens go through the layers together. More of them use each piece of weights more often while it is in the cache.
 const most_words = 128
 
-# How many of them are multiplied with a row of weights together. `multiply` takes one word, or this many, or a multiple of it.
+# How many of them are multiplied with a row of weights together. When the last ones are fewer, what lies behind them in the room for words
+# fills the group, and nobody looks at what comes out of that.
 const group_of_words = 4
 
 # With up to so many words, weights with 8 or 4 bits stay in the order of the file.
@@ -29,25 +30,32 @@ record Group packed:bytes scales:[number] less:[number] mixed:[number]
 # longer when a table needs it.
 record Cpu packs=false mixes=false groups:[Group] sums:[number]
 
+# How many words the math works on for so many: one alone, or full groups.
+fn whole_groups(words: int) -> int
+  if words == 1
+    return 1
+  return (words + group_of_words - 1) // group_of_words * group_of_words
+
 fn new_cpu(packs: bool, mixes: bool) -> Cpu
   let c = Cpu(packs=packs, mixes=mixes)
   for i in 0..most_words // group_of_words
     push(c.groups, Group())
   return c
 
-# Each row of the table times the numbers of each word, added up. `pack` comes before, once for
-# all tables with the same `x`. `x` has `words` times as many numbers as the table has columns, one word after the other, and `out` gets the sums of all rows for the first word, then those for the second, and so on. All cores work on it, and
-# read the weights where they are in the file.
+# Each row of the table times the numbers of each word, added up. `pack` comes before, once for all tables with the same `x`. `x` has the numbers
+# of one word after the other, as many for each as the table has columns, and room for full groups of words. `out` gets the sums of all rows for
+# the first word, then those for the second, and so on. All cores work on it, and read the weights where they are in the file.
 fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number])
-  expect(words == 1 or words <= most_words and words % group_of_words == 0)
-  expect(length(x) >= t.columns * words)
+  let whole = whole_groups(words)
+  expect(words > 0 and words <= most_words)
+  expect(length(x) >= t.columns * whole)
   expect(length(out) >= t.rows * words)
-  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=words)
+  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=whole)
   let from = t.at
   let rows = t.rows
   let groups = c.groups
   let many = rows_in_piece(rows, t.format)
-  let width = many * words
+  let width = many * whole
   let parts = (rows + many - 1) // many
   if length(c.sums) < parts * width
     c.sums = filled(parts * width, 0.0)
@@ -331,7 +339,7 @@ fn pack(c: Cpu, x: [number], columns: int, words: int)
       groups[0] = pack_group(x, 0, columns, 1, true, false)
     return
   let mixes = c.mixes
-  for g in 0..words // group_of_words at once
+  for g in 0..whole_groups(words) // group_of_words at once
     groups[g] = pack_group(x, g * group_of_words * columns, columns, group_of_words, packs, mixes)
 
 fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes: bool) -> Group

@@ -46,7 +46,7 @@ Without `REFERENCE.txt`, it says how much the text surprises the model: the mean
 python3 tests/bench.py build/noira-neural build/compare ./reference MODEL.gguf --other OLDER
 ```
 
-The fast loops in `cpu.na` depend on how they are written. After a change there, `noira check main.na --speed neural` must not list any function whose name begins with `one_` or `four_`.
+The fast loops in `cpu.na` depend on how they are written. After a change there, `noira check main.na --speed neural` must not list any function whose name begins with `row_`, `four_` or `three_`.
 
 ## Commits
 

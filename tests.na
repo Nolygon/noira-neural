@@ -114,6 +114,33 @@ fn test_heat()
   expect(answers[0] == answers[1])
   expect(answers[0] != answers[2])
 
+# Guesses change the time of an answer, and nothing else.
+fn test_guesses()
+  for name in ["f32", "f16", "q8_0", "q4_0"]
+    for heat in [0.0, 0.4]
+      let model = try neural.open_model(f"tests/{name}.gguf")
+      let talks: [neural.Talk] = []
+      let answers: [text] = []
+      for guesses in [true, false]
+        let talk = neural.new_talk(model, 0)
+        talk.guesses = guesses
+        talk.heat = heat
+        talk.most = 60
+        try neural.tell(model, talk, "the cat and the cat and the cat")
+        let all = ""
+        while neural.next_piece(model, talk)
+          all += talk.piece
+        push(answers, all)
+        push(talks, talk)
+      expect(answers[0] == answers[1])
+      expect(talks[0].used == talks[1].used)
+      expect(talks[0].told == talks[1].told)
+      expect(talks[0].scores == talks[1].scores)
+      # A question after it starts from the same place.
+      for talk in talks
+        try neural.tell(model, talk, "the dog")
+      expect(talks[0].scores == talks[1].scores)
+
 fn test_no_room()
   let model = try neural.open_model("tests/f16.gguf")
   let talk = neural.new_talk(model, 4)

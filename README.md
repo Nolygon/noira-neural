@@ -74,6 +74,8 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 
 Writing is about as fast as with llama.cpp, and reading a question takes 1.5 to 3 times as long. The question has about 280 tokens, and 32 are written. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
+These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. The answer stays exactly the same. With Qwen2.5 on 4 cores, repeating a text with corrections went 1.7 to 1.9 times as fast, and other answers between 3% slower and 26% faster. llama.cpp can guess as well, but that isn't compared here.
+
 ## License
 
 [Apache 2.0](LICENSE). [NOTICES.txt](libraries/neural/NOTICES.txt) has the license of the list of letters, which comes from Unicode. Models have licenses of their own.

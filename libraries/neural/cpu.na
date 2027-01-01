@@ -18,10 +18,10 @@ const piece = 16384
 # Room to work in. `packed` and `scales` are what `pack` made, and `sums` is what each row gives for each token.
 record Cpu packed:bytes scales:[number] sums:[number]
 
-# `widest` is how many numbers the longest row has, and `longest` how many rows a table has that is multiplied with many tokens.
-fn new_cpu(widest: int, longest: int) -> Cpu
+# `widest` is how many numbers the longest row has, and `results` how many numbers `multiply` gives at most for more than one token.
+fn new_cpu(widest: int, results: int) -> Cpu
   let blocks = (widest + 31) // 32 * most_words
-  return Cpu(packed=bytes(blocks * 32), scales=filled(blocks, 0.0), sums=filled(longest * most_words, 0.0))
+  return Cpu(packed=bytes(blocks * 32), scales=filled(blocks, 0.0), sums=filled(results, 0.0))
 
 # Each row of the table times the numbers of each word, added up. Tables with
 # packed weights need `pack` before, once for all tables with the same `x`. `x` has `words` times as many numbers as the table has columns, one word

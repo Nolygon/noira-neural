@@ -12,8 +12,9 @@ use tokens
 use layers
 use pick
 use curves
+use guess
 
-const version = "0.0.6"
+const version = "0.0.7"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 smollm
@@ -44,8 +45,12 @@ record Kept numbers:[number]
 #
 # `next_piece` puts what the model says into `piece`. An answer has at most `most` tokens, and `said` counts them. `waiting` is a token that was
 # picked, but that the layers haven't seen, and `held` has the first bytes of a character that isn't whole yet.
-record Talk room=0 used=0 keys:[Kept] values:[Kept] scores:[number] cpu:Cpu
-  word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] gated:[number] upped:[number] last:[number] row:[number] cos:[number] sin:[number]
+#
+# `told` are the tokens so far. With `guesses`, the layers also get some tokens that could come next, which `guess.na` explains. The answer
+# comes sooner then, and is the same. `guessed` are those that weren't needed yet, `ahead` has the scores after each, and `misses` counts how
+# often in a row all of them were wrong.
+record Talk room=0 used=0 keys:[Kept] values:[Kept] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] misses=0 ahead:[number]
+  word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] gated:[number] upped:[number] row:[number] cos:[number] sin:[number]
   heat=0.0 few=40 enough=0.95 seed=1
   piece="" said=0 most=1000000000 waiting=-1 held=""
 
@@ -125,7 +130,7 @@ fn next_piece(m: Model, t: Talk) -> bool
   t.piece = ""
   while t.piece == ""
     if t.waiting >= 0 and t.used < t.room
-      feed(m, t, [t.waiting])
+      go_on(m, t, t.waiting)
       t.waiting = -1
     if t.waiting >= 0 or t.said >= t.most or t.used == 0
       return rest_of(t)

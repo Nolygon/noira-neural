@@ -30,7 +30,7 @@ fn main()
   else
     stop(f"there is no command `{words[0]}`.\n\n{usage()}", 2)
 
-record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false
+record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true
 
 fn usage() -> text
   let out = "usage: noira-neural chat MODEL.gguf \"QUESTION\"       answers. Without a question, it asks for one after the other"
@@ -42,6 +42,7 @@ fn usage() -> text
   out += "\n  --seed 1      another number gives another answer, with --heat"
   out += "\n  --most 256    how many tokens an answer can have"
   out += "\n  --room 2048   how many tokens the whole conversation can have"
+  out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
   out += "\n  --speed       says at the end how long it took"
   return out
 
@@ -56,6 +57,8 @@ fn options_in(words: [text]) -> Options or mistake
     let word = words[i]
     if word == "--speed"
       o.speed = true
+    else if word == "--no-guesses"
+      o.guesses = false
     else if contains(["--heat", "--seed", "--most", "--room"], word)
       i += 1
       if i == length(words)
@@ -104,6 +107,7 @@ fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
   let talk = neural.new_talk(m, o.room)
   talk.heat = o.heat
   talk.seed = o.seed
+  talk.guesses = o.guesses
   talk.most = o.most
   let what = o.what
   let asks = what == ""

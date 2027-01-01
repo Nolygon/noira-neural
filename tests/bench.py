@@ -3,6 +3,7 @@
 #   python3 tests/bench.py build/noira-neural build/compare ./reference MODEL.gguf [--rounds 5] [--cores 1,4] [--other OLDER_NOIRA_NEURAL]
 #
 # The programs take turns, and each number is the middle one of all rounds, because other programs and the heat of the processor change the speed.
+# llama.cpp doesn't guess here, so noira-neural doesn't either. `--other` can be a version from before there were guesses.
 # `reading` is a question of about 280 tokens, and `writing` the 32 tokens after it. Only Linux has what this needs.
 import argparse
 import os
@@ -47,9 +48,9 @@ with open(a.model, "rb") as f:  # So that the first run doesn't wait for the dis
 print(f"{'':28}{'cores':>6}{'reading':>10}{'writing':>10}{'(slowest-fastest)':>20}{'memory':>9}")
 for cores in a.cores.split(","):
     only = ["taskset", "-c", "0" if cores == "1" else f"0-{int(cores) - 1}"]
-    runs = {"noira-neural": (only + [a.program, "continue", a.model, TEXT, "--most", "32", "--speed"], "")}
+    runs = {"noira-neural": (only + [a.program, "continue", a.model, TEXT, "--most", "32", "--speed", "--no-guesses"], "")}
     if a.other:
-        runs["the other noira-neural"] = (only + [a.other] + runs["noira-neural"][0][4:], "")
+        runs["the other noira-neural"] = (only + [a.other] + runs["noira-neural"][0][4:-1], "")
     runs["llama.cpp"] = (only + [a.reference, a.model, cores, "33"], TEXT)
     found = {name: [] for name in runs}
     for _ in range(a.rounds):

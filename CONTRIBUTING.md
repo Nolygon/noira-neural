@@ -14,7 +14,7 @@ noira build main.na --out build/noira-neural
 - `tokens.na` turns text into tokens and back. `letters.txt` says which characters are letters, and which are numbers.
 - `layers.na` is the model itself. It never asks for the format of weights or for the device.
 - `formats.na` has the formats of weights, and `cpu.na` all the math for the processor.
-- `pick.na` picks the next token.
+- `pick.na` picks the next token, and `guess.na` guesses some that could follow, so that the layers can work on them together.
 
 **A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `multiply` in `cpu.na`. **A new device** gets a file with the functions of `cpu.na`. Neither changes `layers.na`.
 

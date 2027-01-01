@@ -1,0 +1,81 @@
+# Guesses what the model will say next, from what was said before. Names, code and quotes often repeat, and then some guesses are right.
+#
+# A few tokens take little more time together than one alone. So the layers get the guesses along with the token that is certain, and give the
+# scores after each of them. Only the picked tokens count: a guess that isn't picked is forgotten, and the scores are the same bits as
+# without guesses. So the answer never changes, only the time.
+use neural
+use layers
+use cpu
+
+const guesses = group_of_words - 1
+
+# How many tokens are compared to find a place that is like now.
+const most_alike = 5
+
+# Goes on with one token, which was picked before.
+fn go_on(m: Model, t: Talk, token: int)
+  if length(t.guessed) > 0 and t.guessed[0] == token
+    # The layers have seen this one already.
+    remove(t.guessed, 0)
+    push(t.told, token)
+    t.used += 1
+    t.misses = 0
+    show_scores_ahead(t, guesses - length(t.guessed))
+    return
+  if length(t.guessed) == guesses
+    t.misses += 1
+  t.guessed = []
+  if t.guesses and t.used + group_of_words <= t.room
+    t.guessed = next_guesses(t, token)
+  if length(t.guessed) == 0
+    feed(m, t, [token])
+    return
+  let all = [token]
+  push_all(all, t.guessed)
+  let keep = copy(t.guessed)
+  feed_ahead(m, t, all)
+  t.guessed = keep
+  show_scores_ahead(t, 0)
+
+fn show_scores_ahead(t: Talk, which: int)
+  let from = which * length(t.scores)
+  for i in 0..length(t.scores)
+    t.scores[i] = t.ahead[from + i]
+
+# What came after the place that is most like now, and the latest of those. At least two tokens have to be the same, and three while the
+# guesses are bad. Without such a place, there are no guesses.
+fn next_guesses(t: Talk, token: int) -> [int]
+  let out: [int] = []
+  let count = length(t.told)
+  let needed = 2
+  if t.misses > 1
+    needed = 3
+  let found = -1
+  let at = count - 1
+  while at > 0 and needed <= most_alike
+    let same = alike(t.told, at, token)
+    if same >= needed
+      found = at
+      needed = same + 1
+    at -= 1
+  if found < 0
+    return out
+  for i in 0..guesses
+    # What comes after the end is the token itself, and then the guesses so far.
+    let from = found + 1 + i
+    if from < count
+      push(out, t.told[from])
+    else if from == count
+      push(out, token)
+    else
+      push(out, out[from - count - 1])
+  return out
+
+# How many tokens up to the place `at` are the same as the last ones with `token` at their end.
+fn alike(told: [int], at: int, token: int) -> int
+  if told[at] != token
+    return 0
+  let same = 1
+  while same < most_alike and at - same >= 0 and told[at - same] == told[length(told) - same]
+    same += 1
+  return same

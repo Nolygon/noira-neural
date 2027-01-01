@@ -13,10 +13,10 @@ noira build main.na --out build/noira-neural
 - `gguf.na` opens a file, reads what is in it and trusts nothing there. The weights stay in the file.
 - `tokens.na` turns text into tokens and back. `letters.txt` says which characters are letters, and which are numbers.
 - `layers.na` is the model itself. It never asks for the format of weights or for the device.
-- `formats.na` has the formats of weights, and `cpu.na` all the math for the processor.
+- `formats.na` has the formats of weights, and `cpu.na` all the math for the processor. `states.na` has that for layers that keep a state, as Mamba 2 does.
 - `pick.na` picks the next token, and `guess.na` guesses some that could follow, so that the layers can work on them together.
 
-**A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `multiply` in `cpu.na`. **A new device** gets a file with the functions of `cpu.na`. Neither changes `layers.na`.
+**A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `multiply` in `cpu.na`. **A new device** gets files with the functions of `cpu.na` and `states.na`. Neither changes `layers.na`.
 
 ## Comparing with llama.cpp
 

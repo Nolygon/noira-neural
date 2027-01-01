@@ -1,6 +1,6 @@
 # noira-neural
 
-Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 170 KB and needs nothing else.
+Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 290 KB and needs nothing else.
 
 **Status:** the first version. It works and is checked against llama.cpp. With 8 and 4 bits it is mostly faster than llama.cpp built for AVX2, and with 16 bits it reads questions more slowly. Names can still change.
 
@@ -45,9 +45,9 @@ fn main()
 | | |
 |---|---|
 | Files | GGUF, version 2 and 3. The weights stay in the file, and the system only loads what is used |
-| Models | The kinds `llama` and `qwen2`. Tried with Qwen2.5 0.5B and SmolLM2 135M |
+| Models | The kinds `llama`, `qwen2` and `granitehybrid`, which mixes Mamba 2 with attention. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M and [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) |
 | Weights | 32 and 16 bits, and 8 and 4 bits as `Q8_0` and `Q4_0` |
-| Tokens | The ways of Qwen 2 and SmolLM. Other models with these kinds, such as Llama 3, cut text differently and are refused for now |
+| Tokens | The ways of Qwen 2, SmolLM and Granite 4. Models that cut text in another way, such as Llama 3, are refused for now |
 | Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere |
 
 A file that it can't use gets a message that says why.
@@ -71,12 +71,13 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 | Qwen2.5 0.5B, 8 bits | 25 / 16 | 73 / 45 | 106 / 99 | 377 / 382 | 614 / 740 |
 | Qwen2.5 0.5B, 4 bits | 30 / 25 | 94 / 56 | 135 / 104 | 444 / 383 | 442 / 696 |
 | Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
+| Granite 4.0 H 350M, 8 bits | 33 / 23 | 93 / 64 | 132 / 125 | 476 / 450 | 425 / 441 |
 
 Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
 
-The question has about 280 tokens, and 32 are written. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
+The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
-These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself what that saves, and stops where it doesn't pay. The answer stays exactly the same. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
+These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself what that saves, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
 
 With `--helper SMALL.gguf`, a smaller model with the same tokens guesses too, which also keeps the answer. Qwen2.5 0.5B helped Qwen2.5 1.5B to write code about 15 to 20% faster, and a story about 10% slower. It is meant for larger models, which weren't tried yet.
 

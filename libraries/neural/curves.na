@@ -51,6 +51,26 @@ fn logarithm(x: number64) -> number64
     part = part * square
   return 2.0 * sum + number64(n) * ln_two
 
+# The next two are as good as a `number` needs, and take a tenth of the time.
+fn power_of_e(x: number64) -> number64
+  if x < -700.0
+    return 0.0
+  let n = int(floor(x * 1.4426950408889634 + 0.5))
+  let r = x - number64(n) * ln_two
+  let y = 1.0 + r * (1.0 + r * (0.5 + r * (0.1666666666666667 + r * (0.0416666666666667 + r * (0.0083333333333333 + r * (0.0013888888888889 + r * (0.0001984126984127 + r * (0.0000248015873016 + r * (0.0000027557319224 + r * (0.0000002755731922))))))))))
+  return y * number64_of_bits(shift_left(n + 1023, 52))
+
+fn short_logarithm(x: number64) -> number64
+  let bits = number64_bits(x)
+  let n = shift_right(bits, 52) - 1023
+  let m = number64_of_bits(bit_or(bit_and(bits, 4503599627370495), 4607182418800017408))
+  if m > 1.4142135623730951
+    m = m * 0.5
+    n += 1
+  let y = (m - 1.0) / (m + 1.0)
+  let square = y * y
+  return 2.0 * y * (1.0 + square * (0.3333333333333333 + square * (0.2 + square * (0.1428571428571428 + square * (0.1111111111111111 + square * (0.0909090909090909 + square * (0.0769230769230769 + square * (0.0666666666666667)))))))) + number64(n) * ln_two
+
 fn is_near(a: number64, b: number64) -> bool
   return abs(a - b) <= abs(b) * 0.0000000000001
 
@@ -76,3 +96,10 @@ fn test_grow()
   expect(far[0] == 0.0)
   expect(far[1] < -0.999999 and far[1] >= -1.0)
   expect(far[2] == far[3])
+
+fn test_short_curves()
+  for i in -3000..3000
+    let x = number64(i) * 0.01
+    let right = long_power_of_e(x)
+    expect(abs(power_of_e(x) - right) <= right * 0.00000000001)
+    expect(abs(short_logarithm(1.0 + right) - logarithm(1.0 + right)) <= 0.00000000001)

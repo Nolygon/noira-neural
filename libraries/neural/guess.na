@@ -22,6 +22,7 @@ const most_alike = 5
 #
 # Guesses only save time when enough of them are right, and that depends on the model, the computer and the text. So each way to guess keeps
 # count of its time and of the tokens that came of it, and the fastest is used. The time never changes the answer.
+# A model that keeps a state can't take back a wrong guess, so it gets none.
 fn go_on(m: Model, t: Talk, token: int)
   if length(t.guessed) > 0 and t.guessed[0] == token
     # The layers have seen this one already.
@@ -36,7 +37,7 @@ fn go_on(m: Model, t: Talk, token: int)
     push(t.ways, Way())
   t.guessed = []
   t.way = way_alone
-  if t.guesses and t.used + group_of_words <= t.room
+  if t.guesses and not m.flows and t.used + group_of_words <= t.room
     let found = most_like_now(t, token)
     let repeats = way_alone
     if found >= 0

@@ -508,10 +508,10 @@ fn four_rows_f16(raw: bytes, from0: int, from1: int, from2: int, from3: int, x: 
 fn all_eight(sums: [number], at: int) -> number
   return sums[at] + sums[at + 1] + (sums[at + 2] + sums[at + 3]) + (sums[at + 4] + sums[at + 5] + (sums[at + 6] + sums[at + 7]))
 
-# `into[i] += x[i]` for the numbers of all words.
-fn add(into: [number], x: [number], count: int)
+# `into[i] += x[i] * by` for the numbers of all words.
+fn add(into: [number], x: [number], by: number, count: int)
   for i in 0..count
-    into[i] += x[i]
+    into[i] += x[i] * by
 
 # Scales the numbers of each word so that the mean of their squares is 1, and then each number by its weight.
 fn normalize(x: [number], weights: [number], epsilon: number, words: int, out: [number])
@@ -562,8 +562,8 @@ fn turn(x: [number], at: int, size: int, halves: bool, cosines: [number], sines:
     x[at + 2 * i + 1] = left * sines[angles_at + i] + right * cosines[angles_at + i]
 
 # What a head of a model looks like. `count` is how many words there were before these, and `room` how many there can be, which is a
-# multiple of `strip`. `sharing` heads have the same keys.
-record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0 halves=false
+# multiple of `strip`. `sharing` heads have the same keys. `scale` keeps what they find small.
+record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0 halves=false scale=1.0
 
 # What is remembered of each word lies in strips, 16 numbers wide. For the keys, a strip has 16 words: the first number of each, then the
 # second of each. For the values, it has 16 numbers of a head: those of the first word, then those of the second. So the processor can work on
@@ -623,7 +623,7 @@ fn one_head(h: Heads, first: int, head: int, queries: [number], keys: [number], 
   let side = panel
   if h.words == 1
     side = 1
-  let scale = 1.0 / sqrt(number(size))
+  let scale = h.scale
   let query = filled(size, 0.0)
   let asked = filled(size * side, 0.0)
   for w in 0..many

@@ -1,6 +1,6 @@
 # Measures noira-neural next to llama.cpp on the same computer: speed, memory, and how good the answers are.
 #
-#   python3 tests/bench.py build/noira-neural build/compare ./reference MODEL.gguf [--rounds 5] [--cores 1,4] [--other OLDER_NOIRA_NEURAL]
+#   python3 tests/bench.py build/noira-neural build/compare ./reference MODEL.gguf [--rounds 5] [--cores 1,4] [--other OLDER_NOIRA_NEURAL] [--letters 1000]
 #
 # The programs take turns, and each number is the middle one of all rounds, because other programs and the heat of the processor change the speed.
 # llama.cpp doesn't guess here, so noira-neural doesn't either. `--other` can be a version from before there were guesses.
@@ -22,7 +22,9 @@ p.add_argument("model")
 p.add_argument("--rounds", type=int, default=5)
 p.add_argument("--cores", default="1,4")
 p.add_argument("--other")
+p.add_argument("--letters", type=int, help="only use the start of the text, for a model that has nothing to add to all of it")
 a = p.parse_args()
+TEXT = TEXT[:a.letters]
 
 
 def run(command, text=""):

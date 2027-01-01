@@ -1,0 +1,75 @@
+# Shares, and the powers of e that they need. Noira has none of its own yet. These only add and multiply, so they give the same bits everywhere.
+
+# For each `wide` numbers.
+fn shares_of(x: [number], wide: int)
+  if wide > 0
+    for r in 0..length(x) // wide
+      share(x, r * wide, wide)
+
+# Gives back the sum of the powers, where the largest is 1.
+#
+# Turns `count` numbers into shares that are 1 together. A share that should be below about 0.0000001 is rounded, often to 0.
+fn share(x: [number], from: int, count: int) -> number
+  let most = x[from]
+  let least = x[from]
+  for i in 0..count
+    most = max(most, x[from + i])
+  for i in 0..count
+    least = min(least, x[from + i])
+  for i in 0..count
+    x[from + i] = x[from + i] - most
+  # Further down, all powers are 0 after rounding.
+  if least - most < -80.0
+    for i in 0..count
+      x[from + i] = max(-80.0, x[from + i])
+  power(x, from, count)
+  let sum = 0.0
+  for i in 0..count
+    sum += x[from + i]
+  for i in 0..count
+    x[from + i] = x[from + i] / sum
+  return sum
+
+# e to the power of each number, for numbers from -80 to 0.
+#
+# This goes from e to the power of x / 256 to that of x in eight steps. It leaves out the 1 until the end, which keeps the steps precise.
+fn power(x: [number], from: int, count: int)
+  for i in 0..count
+    let r = x[from + i] * 0.00390625
+    let y1 = r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * (0.008333334 + r * 0.0013888889)))))
+    let y2 = y1 * (2.0 + y1)
+    let y4 = y2 * (2.0 + y2)
+    let y8 = y4 * (2.0 + y4)
+    let y16 = y8 * (2.0 + y8)
+    let y32 = y16 * (2.0 + y16)
+    let y64 = y32 * (2.0 + y32)
+    let y128 = y64 * (2.0 + y64)
+    x[from + i] = y128 * (2.0 + y128) + 1.0
+
+# The logarithm to the base e of a number above 0.
+fn logarithm(x: number64) -> number64
+  let bits = number64_bits(x)
+  let n = shift_right(bits, 52) - 1023
+  let m = number64_of_bits(bit_or(bit_and(bits, 4503599627370495), 4607182418800017408))
+  if m > 1.4142135623730951
+    m = m / 2.0
+    n += 1
+  let y = (m - 1.0) / (m + 1.0)
+  let square = y * y
+  let sum: number64 = 0.0
+  let part = y
+  for i in 0..20
+    sum += part / number64(2 * i + 1)
+    part = part * square
+  return 2.0 * sum + number64(n) * 0.6931471805599453
+
+fn power_of(x: number64, count: int) -> number64
+  let out: number64 = 1.0
+  let by = x
+  let left = count
+  while left > 0
+    if left % 2 == 1
+      out = out * by
+    by = by * by
+    left = left // 2
+  return out

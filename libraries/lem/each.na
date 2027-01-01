@@ -1,0 +1,186 @@
+# What is done with one number after the other. The loops are written so that Noira does eight of them at once.
+
+enum Sign plus minus times over
+
+# How two tensors go together: `same` is for partners side by side, and with `first` or `second` the one number of that tensor stays for the whole run.
+enum Run same first second
+
+# The last sizes that go together in the same way are one run of `count` numbers, and `a_steps` and `b_steps` say how far to go for each size in
+# front of it.
+record Fit fits=true sizes:[int] outer:[int] a_steps:[int] b_steps:[int] run=Run.same count=1
+
+fn size_at(sizes: [int], i: int, most: int) -> int
+  let from = most - length(sizes)
+  if i < from
+    return 1
+  return sizes[i - from]
+
+fn fit_of(a: [int], b: [int]) -> Fit
+  let f = Fit()
+  let most = max(length(a), length(b))
+  for i in 0..most
+    let x = size_at(a, i, most)
+    let y = size_at(b, i, most)
+    if x != y and x != 1 and y != 1
+      f.fits = false
+      return f
+    if x == 1
+      push(f.sizes, y)
+    else
+      push(f.sizes, x)
+  let i = most - 1
+  let known = false
+  let a_step = 1
+  let b_step = 1
+  while i >= 0
+    let x = size_at(a, i, most)
+    let y = size_at(b, i, most)
+    if x != 1 or y != 1
+      let run = Run.same
+      if x != y and x == 1
+        run = Run.first
+      if x != y and y == 1
+        run = Run.second
+      if not known
+        f.run = run
+        known = true
+      if run != f.run
+        break
+      f.count *= f.sizes[i]
+      a_step *= x
+      b_step *= y
+    i -= 1
+  while i >= 0
+    let x = size_at(a, i, most)
+    let y = size_at(b, i, most)
+    insert(f.outer, 0, f.sizes[i])
+    if x == 1
+      insert(f.a_steps, 0, 0)
+    else
+      insert(f.a_steps, 0, a_step)
+    if y == 1
+      insert(f.b_steps, 0, 0)
+    else
+      insert(f.b_steps, 0, b_step)
+    a_step *= x
+    b_step *= y
+    i -= 1
+  return f
+
+# Where run `n` begins in the tensor with these steps.
+fn place_in(f: Fit, n: int, steps: [int]) -> int
+  let rest = n
+  let place = 0
+  let i = length(steps) - 1
+  while i >= 0
+    place += rest % f.outer[i] * steps[i]
+    rest = rest // f.outer[i]
+    i -= 1
+  return place
+
+fn work(out: [number], a: [number], b: [number], f: Fit, sign: Sign)
+  if length(out) == 0
+    return
+  for n in 0..length(out) // f.count
+    let x = place_in(f, n, f.a_steps)
+    let y = place_in(f, n, f.b_steps)
+    match f.run
+      Run.same
+        both(out, n * f.count, a, x, b, y, f.count, sign)
+      Run.first
+        from_one(out, n * f.count, a[x], b, y, f.count, sign)
+      Run.second
+        with_one(out, n * f.count, a, x, b[y], f.count, sign)
+
+fn both(out: [number], to: int, a: [number], x: int, b: [number], y: int, count: int, sign: Sign)
+  match sign
+    Sign.plus
+      for i in 0..count
+        out[to + i] = a[x + i] + b[y + i]
+    Sign.minus
+      for i in 0..count
+        out[to + i] = a[x + i] - b[y + i]
+    Sign.times
+      for i in 0..count
+        out[to + i] = a[x + i] * b[y + i]
+    Sign.over
+      for i in 0..count
+        out[to + i] = a[x + i] / b[y + i]
+
+fn with_one(out: [number], to: int, a: [number], x: int, one: number, count: int, sign: Sign)
+  match sign
+    Sign.plus
+      for i in 0..count
+        out[to + i] = a[x + i] + one
+    Sign.minus
+      for i in 0..count
+        out[to + i] = a[x + i] - one
+    Sign.times
+      for i in 0..count
+        out[to + i] = a[x + i] * one
+    Sign.over
+      for i in 0..count
+        out[to + i] = a[x + i] / one
+
+fn from_one(out: [number], to: int, one: number, b: [number], y: int, count: int, sign: Sign)
+  match sign
+    Sign.plus
+      for i in 0..count
+        out[to + i] = one + b[y + i]
+    Sign.minus
+      for i in 0..count
+        out[to + i] = one - b[y + i]
+    Sign.times
+      for i in 0..count
+        out[to + i] = one * b[y + i]
+    Sign.over
+      for i in 0..count
+        out[to + i] = one / b[y + i]
+
+fn cut(out: [number], x: [number])
+  for i in 0..length(x)
+    out[i] = max(x[i], 0.0)
+
+fn add_row(out: [number], to: int, x: [number], from: int, count: int)
+  for i in 0..count
+    out[to + i] = out[to + i] + x[from + i]
+
+# Sixteen sums side by side are faster than one, and round less. After 4096 numbers they go into a sum with 64 bits. `sums` has room for the 16.
+fn sum_of(x: [number], from: int, count: int, sums: [number]) -> number
+  let whole: number64 = 0.0
+  let i = 0
+  while i + 16 <= count
+    let groups = min((count - i) // 16, 256)
+    for j in 0..16
+      sums[j] = 0.0
+    add_groups(sums, x, from + i, groups)
+    for j in 0..16
+      whole += number64(sums[j])
+    i += groups * 16
+  while i < count
+    whole += number64(x[from + i])
+    i += 1
+  return number(whole)
+
+fn add_groups(sums: [number], x: [number], from: int, groups: int)
+  for g in 0..groups
+    for c in 0..2
+      for j in 0..8
+        sums[c * 8 + j] += x[from + g * 16 + c * 8 + j]
+
+# Adds up along one size. `many` numbers that are `wide` apart make one, and that `groups` times.
+fn add_along(out: [number], x: [number], sizes: [int], which: int, sums: [number])
+  let many = sizes[which]
+  let wide = 1
+  for i in which + 1..length(sizes)
+    wide *= sizes[i]
+  for g in 0..length(out) // max(wide, 1)
+    if wide == 1
+      out[g] = sum_of(x, g * many, many, sums)
+    else
+      for i in 0..many
+        add_row(out, g * wide, x, (g * many + i) * wide, wide)
+
+fn clear_all(x: [number])
+  for i in 0..length(x)
+    x[i] = 0.0

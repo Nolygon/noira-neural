@@ -41,7 +41,7 @@ fn go_on(m: Model, t: Talk, token: int)
     push(t.ways, Way())
   t.guessed = []
   t.way = way_alone
-  if t.guesses and not m.flows and t.used + most_guesses < t.room
+  if t.guesses and not m.flows and not t.on_card and t.used + most_guesses < t.room
     let found = most_like_now(t, token)
     let likely: [int] = []
     let level = 0

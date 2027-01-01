@@ -1,0 +1,303 @@
+# What the graphics card works out for a language model. Each kernel gets `plan`, which stays the same, and `now`, which says what is new: how many
+# words go through together, and how many were there before.
+#
+# The numbers of the words follow each other, as for the processor.
+
+record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0
+record Now words=0 used=0
+
+bind plan: Plan at 0
+bind now: Now at 1
+
+# The steps of sizes have 16 bits.
+shader fn number_of_half(bits: int) -> number
+  let size = bit_and(bits, 32767)
+  let power = shift_right(size, 10)
+  let some = pick(power == 0, number(size) / 16777216.0, as_number(shift_left(size + 114688, 13)))
+  return pick(bit_and(bits, 32768) != 0, -some, some)
+
+bind table: [ivec4] at 2
+bind from: [vec4] at 3
+bind sums: [number] at 4
+bind bias: [number] at 5
+bind to: [number] at 6
+
+# A row of a table times a word. 256 weights with 4 bits are 9 times 16 bytes, as in the file.
+compute fn times_q4_k(index: int)
+  if index >= plan.rows * now.words
+    return
+  let row = index % plan.rows
+  let word = index // plan.rows
+  let parts = plan.columns // 256
+  let total = bias[row]
+  for s in 0..parts
+    total += part_of_q4_k((row * parts + s) * 9, (word * parts + s) * 64, (word * parts + s) * 8)
+  to[index] = total
+
+# The same for one part of a row, so that a single word keeps more of the card busy. `gather` adds the parts up.
+compute fn split_q4_k(index: int)
+  let parts = plan.columns // 256
+  if index < plan.rows * parts
+    let s = index % parts
+    to[index] = part_of_q4_k(index * 9, s * 64, s * 8)
+
+# What 256 weights with 4 bits give.
+shader fn part_of_q4_k(at: int, x: int, lows: int) -> number
+  let head = table[at]
+  let sum = 0.0
+  let less = 0.0
+  for j in 0..4
+    let a = table[at + 1 + j * 2]
+    let b = table[at + 2 + j * 2]
+    let low = 0.0
+    let high = 0.0
+    for i in 0..4
+      let p = pick_one(a, i)
+      let q = pick_one(b, i)
+      low += dot(four_low(p), from[x + j * 16 + i]) + dot(four_low(q), from[x + j * 16 + 4 + i])
+      high += dot(four_low(shift_right(p, 4)), from[x + j * 16 + 8 + i]) + dot(four_low(shift_right(q, 4)), from[x + j * 16 + 12 + i])
+    let size0 = size_at(head.y, head.w, j * 2)
+    let size1 = size_at(head.y, head.w, j * 2 + 1)
+    let least0 = size_at(head.z, shift_right(head.w, 4), j * 2)
+    let least1 = size_at(head.z, shift_right(head.w, 4), j * 2 + 1)
+    sum += low * number(size0) + high * number(size1)
+    less += sums[lows + j * 2] * number(least0) + sums[lows + j * 2 + 1] * number(least1)
+  return sum * number_of_half(bit_and(head.x, 65535)) - less * number_of_half(bit_and(shift_right(head.x, 16), 65535))
+
+shader fn pick_one(v: ivec4, i: int) -> int
+  return pick(i < 2, pick(i == 0, v.x, v.y), pick(i == 2, v.z, v.w))
+
+shader fn four_low(n: int) -> vec4
+  return vec4(number(bit_and(n, 15)), number(bit_and(shift_right(n, 8), 15)), number(bit_and(shift_right(n, 16), 15)), number(bit_and(shift_right(n, 24), 15)))
+
+# The first four sizes are the low 6 bits of each byte. The others have their high 2 bits there, and the low 4 in another int.
+shader fn size_at(first: int, last: int, i: int) -> int
+  let by = i % 4 * 8
+  return pick(i < 4, bit_and(shift_right(first, by), 63), bit_or(bit_and(shift_right(last, by), 15), bit_and(shift_right(shift_right(first, by), 2), 48)))
+
+bind ints: [int] at 2
+
+# 256 weights with 6 bits are 53 ints here: 128 bytes with the low halves, 64 with the high bits, 16 sizes, and the step.
+compute fn times_q6_k(index: int)
+  if index >= plan.rows * now.words
+    return
+  let row = index % plan.rows
+  let word = index // plan.rows
+  let parts = plan.columns // 256
+  let total = bias[row]
+  for s in 0..parts
+    total += part_of_q6_k((row * parts + s) * 53, (word * parts + s) * 64)
+  to[index] = total
+
+compute fn split_q6_k(index: int)
+  let parts = plan.columns // 256
+  if index < plan.rows * parts
+    to[index] = part_of_q6_k(index * 53, index % parts * 64)
+
+bind parts_in: [number] at 2
+bind start: [number] at 3
+bind whole: [number] at 4
+
+compute fn gather(index: int)
+  if index >= plan.rows
+    return
+  let parts = plan.columns // 256
+  let total = start[index]
+  for s in 0..parts
+    total += parts_in[index * parts + s]
+  whole[index] = total
+
+# What 256 weights with 6 bits give.
+shader fn part_of_q6_k(at: int, x: int) -> number
+  let sum = 0.0
+  for b in 0..16
+    let low = at + b // 8 * 16 + b % 4 * 4
+    let high = at + 32 + b // 8 * 8 + b % 2 * 4
+    let by = b % 8 // 4 * 4
+    let more = b % 8 // 2 * 2
+    let part = 0.0
+    for i in 0..4
+      let p = shift_right(ints[low + i], by)
+      let q = shift_right(ints[high + i], more)
+      part += dot(four_low(p) + four_high(q) - vec4(32.0), from[x + b * 4 + i])
+    let size = shift_right(shift_left(ints[at + 48 + b // 4], 24 - b % 4 * 8), 24)
+    sum += part * number(size)
+  return sum * number_of_half(ints[at + 52])
+
+shader fn four_high(n: int) -> vec4
+  return vec4(number(bit_and(n, 3)), number(bit_and(shift_right(n, 8), 3)), number(bit_and(shift_right(n, 16), 3)), number(bit_and(shift_right(n, 24), 3))) * 16.0
+
+bind weights_in: [vec4] at 2
+
+# Weights that were unpacked to 32 bits.
+compute fn times_plain(index: int)
+  if index >= plan.rows * now.words
+    return
+  let row = index % plan.rows
+  let word = index // plan.rows
+  let wide = plan.columns // 4
+  let total = bias[row]
+  for i in 0..wide
+    total += dot(weights_in[row * wide + i], from[word * wide + i])
+  to[index] = total
+
+bind in32: [vec4] at 2
+bind sums_out: [number] at 3
+
+# The sum of each 32 numbers, which the 4-bit tables need.
+compute fn sum_up(index: int)
+  if index >= plan.columns // 32 * now.words
+    return
+  let sum = vec4(0.0)
+  for i in 0..8
+    sum += in32[index * 8 + i]
+  sums_out[index] = dot(sum, vec4(1.0))
+
+bind word_in: [vec4] at 2
+bind weights: [vec4] at 3
+bind word_out: [vec4] at 4
+bind lengths: [number] at 5
+
+# One number for each word, and then `normalize` uses it.
+compute fn measure(index: int)
+  if index >= now.words
+    return
+  let wide = plan.columns // 4
+  let sum = 0.0
+  for i in 0..wide
+    let x = word_in[index * wide + i]
+    sum += dot(x, x)
+  lengths[index] = 1.0 / sqrt(sum / number(plan.columns) + plan.epsilon)
+
+compute fn normal(index: int)
+  let wide = plan.columns // 4
+  if index >= wide * now.words
+    return
+  word_out[index] = word_in[index] * weights[index % wide] * lengths[index // wide]
+
+bind added: [vec4] at 2
+bind words: [vec4] at 3
+
+compute fn add_to(index: int)
+  if index < plan.columns // 4 * now.words
+    words[index] = words[index] + added[index] * plan.scale
+
+bind all_words: [vec4] at 2
+bind last_word: [vec4] at 3
+
+# Only the last word of several needs scores.
+compute fn keep_last(index: int)
+  let wide = plan.columns // 4
+  if index < wide
+    last_word[index] = all_words[(now.words - 1) * wide + index]
+
+bind gate_in: [vec4] at 2
+bind up_in: [vec4] at 3
+bind gate_out: [vec4] at 4
+
+# `g * sigmoid(g) * u`
+compute fn gate_words(index: int)
+  if index >= plan.columns // 4 * now.words
+    return
+  let g = gate_in[index]
+  gate_out[index] = g / (vec4(1.0) + exp(-g)) * up_in[index]
+
+bind key_in: [number] at 2
+bind value_in: [number] at 3
+bind turns: [vec2] at 4
+bind keys: [number] at 5
+bind values: [number] at 6
+
+# Turns number `i` of a head by the angle of its pair.
+shader fn turned(a: number, b: number, turn: vec2, second: bool) -> number
+  return pick(second, a * turn.y + b * turn.x, a * turn.x - b * turn.y)
+
+shader fn first_of(i: int) -> int
+  return pick(plan.halves != 0, i % (plan.each // 2), i // 2 * 2)
+
+shader fn pair_of(i: int) -> int
+  return pick(plan.halves != 0, i % (plan.each // 2), i // 2)
+
+# Keeps the keys, turned, and the values of the new words.
+compute fn keep(index: int)
+  let less = plan.each * plan.shared
+  if index >= less * now.words
+    return
+  let word = index // less
+  let i = index % plan.each
+  let a = index - i + first_of(i)
+  let b = a + pick(plan.halves != 0, plan.each // 2, 1)
+  let second = pick(plan.halves != 0, i >= plan.each // 2, i % 2 == 1)
+  let place = now.used * less + index
+  keys[place] = turned(key_in[a], key_in[b], turns[word * (plan.each // 2) + pair_of(i)], second)
+  values[place] = value_in[index]
+
+bind asked: [number] at 2
+bind asked_turned: [number] at 4
+bind query_turns: [vec2] at 3
+
+compute fn turn_query(index: int)
+  let all = plan.each * plan.heads
+  if index >= all * now.words
+    return
+  let i = index % plan.each
+  let a = index - i + first_of(i)
+  let b = a + pick(plan.halves != 0, plan.each // 2, 1)
+  let second = pick(plan.halves != 0, i >= plan.each // 2, i % 2 == 1)
+  asked_turned[index] = turned(asked[a], asked[b], query_turns[index // all * (plan.each // 2) + pair_of(i)], second) * plan.scale
+
+bind query: [vec4] at 2
+bind key: [vec4] at 3
+bind fits: [number] at 4
+
+# How well each word before fits what a head asks for. Item `(word * heads + head) * room + place`.
+compute fn fit(index: int)
+  let place = index % plan.room
+  let who = index // plan.room
+  let word = who // plan.heads
+  if word >= now.words or place > now.used + word
+    return
+  let head = who % plan.heads
+  let four = plan.each // 4
+  let q = who * four
+  let k = (place * plan.shared + head * plan.shared // plan.heads) * four
+  let sum = 0.0
+  for i in 0..four
+    sum += dot(query[q + i], key[k + i])
+  fits[index] = sum
+
+bind fits_in: [number] at 2
+bind tops: [vec2] at 3
+
+# The largest of a head, and the sum of all of them as shares of it.
+compute fn top_of(index: int)
+  if index >= now.words * plan.heads
+    return
+  let count = now.used + index // plan.heads + 1
+  let at = index * plan.room
+  let top = fits_in[at]
+  for i in 1..count
+    top = max(top, fits_in[at + i])
+  let sum = 0.0
+  for i in 0..count
+    sum += exp(fits_in[at + i] - top)
+  tops[index] = vec2(top, 1.0 / sum)
+
+bind value: [vec4] at 4
+bind learned: [vec4] at 5
+
+compute fn learn(index: int)
+  let four = plan.each // 4
+  let who = index // four
+  let word = who // plan.heads
+  if word >= now.words
+    return
+  let head = who % plan.heads
+  let top = tops[who]
+  let at = who * plan.room
+  let v = head * plan.shared // plan.heads * four + index % four
+  let wide = plan.shared * four
+  let sum = vec4(0.0)
+  for i in 0..now.used + word + 1
+    sum += value[i * wide + v] * (exp(fits_in[at + i] - top.x) * top.y)
+  learned[index] = sum

@@ -1,0 +1,708 @@
+# LEM, a lightweight machine learning library. A program says `use lem` and writes `lem.` in front of these names.
+#
+#   let pixels = lem.random([64, 784], 0.0, 1.0, 1)
+#   let weights = lem.random([784, 10], -0.1, 0.1, 2)
+#   let shares = lem.softmax(lem.dot(pixels, weights))
+#   print(lem.show(shares))
+#
+# To train, a program writes down the steps of a model once, and then runs them as often as it likes:
+#
+#   let plan = lem.new_plan()
+#   let x = lem.input(plan, [64, 784])
+#   let answers = lem.input(plan, [64])
+#   let scores = lem.layer(plan, lem.relu_step(plan, lem.layer(plan, x, 128, 1)), 10, 2)
+#   let loss = lem.choice_step(plan, scores, answers)
+#   let adam = lem.new_adam(plan)
+#   let order = lem.shuffled(60000, 3)
+#   for i in 0..60000 // 64
+#     lem.pick(plan, x, pictures, order, i * 64)
+#     lem.pick(plan, answers, digits, order, i * 64)
+#     lem.forward(plan)
+#     lem.backward(plan, loss)
+#     lem.adam_step(plan, adam, 0.001)
+#
+# A tensor is a table of numbers with any count of sizes. Every function here gives back a new one and leaves what it got as it was, except `put`.
+# Sizes that don't fit are a mistake in the program, so they stop it and say which sizes they were.
+use each
+use tables
+use curves
+use steps
+use learn
+use card
+use cuda
+use kernels
+use small
+use practice
+
+const version = "0.0.17"
+
+# `numbers` has them row after row, so the last size counts fastest. A tensor without sizes is a single number.
+record Tensor numbers:[number] sizes:[int]
+
+# A table that `dot` needs more than once, such as weights, in the order that multiplying wants. Changing the tensor it came from doesn't change it.
+record Ready strips:[[number]] rows=0 columns=0
+
+# What a step does. `given` is for inputs and weights.
+enum Act given plus minus times over dot relu softmax turn reshape sum sum_over choice
+
+# One step of a plan. `a` and `b` are the numbers of earlier steps, or -1. `numbers` is its result.
+#
+# `slopes` says how much the loss changes with each of these numbers. Only steps that depend on a weight have them, which is what `learns` is for, and
+# only those that lead to the loss are `reached` by `backward`.
+#
+# The rest is memory that the step keeps, so that it asks for none later: a room for the multiplication, and for that of each slope, and the shares
+# of `choice_step`.
+record Step act=Act.given a=-1 b=-1 sizes:[int] numbers:[number] slopes:[number] learns=false weight=false reached=false
+  which=0 fit:Fit room:Room a_room:Room b_room:Room shares:[number] blank=false
+
+# `row` has room for one run of a step such as `add_step`, and `sums` for 16 numbers.
+record Plan steps:[Step] row:[number] sums:[number]
+
+# What Adam remembers of each weight: the mean of its last slopes, and of their squares. `rounds` counts how often it ran.
+record Adam means:[[number]] squares:[[number]] rounds=0
+
+# Making tensors
+
+fn tensor(take numbers: [number], sizes: [int]) -> Tensor
+  if length(numbers) != count_of(sizes)
+    stop(f"{length(numbers)} numbers don't fill {words(sizes)}")
+  return Tensor(numbers=numbers, sizes=copy(sizes))
+
+fn single(x: number) -> Tensor
+  return Tensor(numbers=[x], sizes=[])
+
+fn full(sizes: [int], x: number) -> Tensor
+  return Tensor(numbers=filled(count_of(sizes), x), sizes=copy(sizes))
+
+fn zeros(sizes: [int]) -> Tensor
+  return full(sizes, 0.0)
+
+# Numbers from `least` up to, but not including, `most`. The same seed always gives the same ones.
+fn random(sizes: [int], least: number, most: number, seed: int) -> Tensor
+  let t = zeros(sizes)
+  let r = first_of(seed)
+  for i in 0..length(t.numbers)
+    r = next_of(r)
+    let part = number(bits_of(r)) / 16777216.0
+    t.numbers[i] = min(least + (most - least) * part, most)
+  return t
+
+# Looking at them
+
+fn at(t: Tensor, place: [int]) -> number
+  return t.numbers[place_of(t, place)]
+
+fn put(t: Tensor, place: [int], x: number)
+  t.numbers[place_of(t, place)] = x
+
+fn place_of(t: Tensor, place: [int]) -> int
+  if length(place) != length(t.sizes)
+    stop(f"{words(place)} isn't a place in {words(t.sizes)}")
+  let n = 0
+  for i, size in t.sizes
+    if place[i] < 0 or place[i] >= size
+      stop(f"{words(place)} isn't a place in {words(t.sizes)}")
+    n = n * size + place[i]
+  return n
+
+# The sizes, and each row on a line of its own. Of large tensors only the first numbers.
+fn show(t: Tensor) -> text
+  let out = [words(t.sizes)]
+  let wide = 1
+  if length(t.sizes) > 0
+    wide = t.sizes[length(t.sizes) - 1]
+  let from = 0
+  while from < length(t.numbers) and length(out) <= 10
+    let row: [text] = []
+    for i in 0..min(wide, 10)
+      push(row, text(t.numbers[from + i]))
+    if wide > 10
+      push(row, "...")
+    push(out, join(row, " "))
+    from += wide
+  if from < length(t.numbers)
+    push(out, "...")
+  return join(out, "\n")
+
+# Whether both have the same sizes, and no number is further than `far` from its partner.
+fn is_near(a: Tensor, b: Tensor, far: number) -> bool
+  if a.sizes != b.sizes
+    return false
+  for i in 0..length(a.numbers)
+    if not (abs(a.numbers[i] - b.numbers[i]) <= far)
+      return false
+  return true
+
+# Each number with its partner. Sizes are compared from the last one. Where one tensor has the size 1, or has no more sizes, its numbers are used
+# again for all places of the other, so a row can be added to each row of a table. PyTorch does the same.
+
+fn add(a: Tensor, b: Tensor) -> Tensor
+  return pairs(a, b, Sign.plus)
+
+fn subtract(a: Tensor, b: Tensor) -> Tensor
+  return pairs(a, b, Sign.minus)
+
+fn multiply(a: Tensor, b: Tensor) -> Tensor
+  return pairs(a, b, Sign.times)
+
+fn divide(a: Tensor, b: Tensor) -> Tensor
+  return pairs(a, b, Sign.over)
+
+fn pairs(a: Tensor, b: Tensor, sign: Sign) -> Tensor
+  let fit = checked_fit(a.sizes, b.sizes)
+  let out = zeros(fit.sizes)
+  work(out.numbers, a.numbers, b.numbers, fit, sign)
+  return out
+
+# Numbers below 0 become 0.
+fn relu(t: Tensor) -> Tensor
+  let out = zeros(t.sizes)
+  cut(out.numbers, t.numbers)
+  return out
+
+# Turns the numbers of each row, which is the last size, into shares that are 1 together. Larger numbers get larger shares.
+fn softmax(t: Tensor) -> Tensor
+  let out = Tensor(numbers=copy(t.numbers), sizes=copy(t.sizes))
+  shares_of(out.numbers, last_of(t.sizes))
+  return out
+
+# Adding up
+
+fn sum(t: Tensor) -> number
+  return sum_of(t.numbers, 0, length(t.numbers), filled(16, 0.0))
+
+# Adds up along one size, which is gone after that. For a table, 0 adds up each column and 1 each row.
+fn sum_over(t: Tensor, which: int) -> Tensor
+  check_size(t.sizes, which)
+  let out = zeros(sizes_without(t.sizes, which))
+  add_along(out.numbers, t.numbers, t.sizes, which, filled(16, 0.0))
+  return out
+
+# Tables
+
+# The same numbers in the same order with other sizes.
+fn reshape(t: Tensor, sizes: [int]) -> Tensor
+  check_reshape(t.sizes, sizes)
+  return Tensor(numbers=copy(t.numbers), sizes=copy(sizes))
+
+# Rows become columns.
+fn turn(t: Tensor) -> Tensor
+  check_turn(t.sizes)
+  let out = zeros([t.sizes[1], t.sizes[0]])
+  turn_into(out.numbers, t.numbers, t.sizes[0], t.sizes[1])
+  return out
+
+# Multiplies two tables: each row of `a` with each column of `b`. The result is the same to the last bit on every computer, with any count of cores.
+fn dot(a: Tensor, b: Tensor) -> Tensor
+  check_tables(a.sizes, b.sizes)
+  let out = zeros([a.sizes[0], b.sizes[1]])
+  multiply_tables(out.numbers, a.numbers, false, b.numbers, false, a.sizes[0], a.sizes[1], b.sizes[1], new_room(a.sizes[0], a.sizes[1], b.sizes[1], true), true)
+  return out
+
+fn ready(b: Tensor) -> Ready
+  if length(b.sizes) != 2
+    stop(f"only a table can be multiplied, and not {words(b.sizes)}")
+  let out = Ready(strips=new_strips(b.sizes[0], b.sizes[1]), rows=b.sizes[0], columns=b.sizes[1])
+  fill_strips(out.strips, b.numbers, false, b.sizes[0], b.sizes[1])
+  return out
+
+# The same as `dot`, with what `ready` made of the second table.
+fn dot_ready(a: Tensor, b: Ready) -> Tensor
+  check_tables(a.sizes, [b.rows, b.columns])
+  let out = zeros([a.sizes[0], b.columns])
+  multiply_strips(out.numbers, a.numbers, false, b.strips, new_parts(a.sizes[0], b.rows, b.columns), a.sizes[0], b.rows, b.columns, true)
+  return out
+
+fn check_tables(a: [int], b: [int])
+  if length(a) != 2 or length(b) != 2
+    stop(f"only tables can be multiplied, and not {words(a)} and {words(b)}")
+  if a[1] != b[0]
+    stop(f"{words(a)} and {words(b)} can't be multiplied, because {a[1]} isn't {b[0]}")
+
+# Plans
+#
+# Each of these functions adds a step and gives back its number, which stands for its result in later steps. The numbers themselves only come
+# with `forward`. What a step does is said at the function without `_step`.
+
+fn new_plan() -> Plan
+  return Plan(sums=filled(16, 0.0))
+
+# Something from outside, such as pictures. `set` fills it.
+fn input(p: Plan, sizes: [int]) -> int
+  return add_given(p, zeros(sizes), false)
+
+# Something to learn. It starts with the numbers of `t`.
+fn weight(p: Plan, t: Tensor) -> int
+  return add_given(p, copy(t), true)
+
+fn add_step(p: Plan, a: int, b: int) -> int
+  return pair_step(p, Act.plus, a, b)
+
+fn subtract_step(p: Plan, a: int, b: int) -> int
+  return pair_step(p, Act.minus, a, b)
+
+fn multiply_step(p: Plan, a: int, b: int) -> int
+  return pair_step(p, Act.times, a, b)
+
+fn divide_step(p: Plan, a: int, b: int) -> int
+  return pair_step(p, Act.over, a, b)
+
+fn relu_step(p: Plan, a: int) -> int
+  return new_step(p, Act.relu, a, -1, sizes_of(p, a))
+
+fn softmax_step(p: Plan, a: int) -> int
+  last_of(sizes_of(p, a))
+  return new_step(p, Act.softmax, a, -1, sizes_of(p, a))
+
+fn sum_step(p: Plan, a: int) -> int
+  return new_step(p, Act.sum, a, -1, [])
+
+fn sum_over_step(p: Plan, a: int, which: int) -> int
+  let sizes = sizes_of(p, a)
+  check_size(sizes, which)
+  let n = new_step(p, Act.sum_over, a, -1, sizes_without(sizes, which))
+  p.steps[n].which = which
+  return n
+
+fn reshape_step(p: Plan, a: int, sizes: [int]) -> int
+  check_reshape(sizes_of(p, a), sizes)
+  return new_step(p, Act.reshape, a, -1, sizes)
+
+fn turn_step(p: Plan, a: int) -> int
+  let sizes = sizes_of(p, a)
+  check_turn(sizes)
+  return new_step(p, Act.turn, a, -1, [sizes[1], sizes[0]])
+
+fn dot_step(p: Plan, a: int, b: int) -> int
+  let x = sizes_of(p, a)
+  let y = sizes_of(p, b)
+  check_tables(x, y)
+  let n = new_step(p, Act.dot, a, b, [x[0], y[1]])
+  p.steps[n].room = new_room(x[0], x[1], y[1], true)
+  return n
+
+# A layer of `wide` numbers: each is a sum of all numbers in a row of `a`, times a weight each, plus one more weight. The weights start at random
+# from the seed, the smaller the more there are to add up, as in PyTorch.
+fn layer(p: Plan, a: int, wide: int, seed: int) -> int
+  let sizes = sizes_of(p, a)
+  if length(sizes) != 2 or sizes[1] < 1
+    stop(f"a layer needs a table with at least one column, and not {words(sizes)}")
+  let most = 1.0 / sqrt(number(sizes[1]))
+  let w = weight(p, random([sizes[1], wide], -most, most, seed * 2))
+  let more = weight(p, random([wide], -most, most, seed * 2 + 1))
+  return add_step(p, dot_step(p, a, w), more)
+
+# The loss for choosing one of several answers, also called cross-entropy. `scores` has a row for each example, with a number for each answer, and
+# `answers` has the place of the right one. The loss is the mean of `-ln` of the share that `softmax` gives the right answer, so 0 is the best.
+fn choice_step(p: Plan, scores: int, answers: int) -> int
+  let sizes = sizes_of(p, scores)
+  let right = step_at(p, answers)
+  if length(sizes) != 2 or right.sizes != [sizes[0]]
+    stop(f"{words(right.sizes)} answers don't fit scores of {words(sizes)}")
+  if right.learns
+    stop("the right answers can't depend on a weight")
+  if sizes[0] < 1 or sizes[1] < 1
+    stop("a choice needs at least one example and one answer")
+  let n = new_step(p, Act.choice, scores, answers, [])
+  p.steps[n].shares = filled(count_of(sizes), 0.0)
+  return n
+
+# Changes the numbers of an input or a weight.
+fn set(p: Plan, n: int, t: Tensor)
+  let s = step_at(p, n)
+  if s.act != Act.given
+    stop(f"step {n} is worked out, so it can't be set")
+  if s.sizes != t.sizes
+    stop(f"step {n} is {words(s.sizes)}, and not {words(t.sizes)}")
+  copy_row(s.numbers, 0, t.numbers, 0, length(t.numbers))
+
+# Fills an input with rows of `t`: the one that `order[from]` says, then that of `order[from + 1]`, and so on. Each row can have sizes of its own.
+fn pick(p: Plan, n: int, t: Tensor, order: [int], from: int)
+  let s = step_at(p, n)
+  if s.act != Act.given
+    stop(f"step {n} is worked out, so it can't be set")
+  if length(s.sizes) == 0 or length(s.sizes) != length(t.sizes)
+    stop(f"rows of {words(t.sizes)} don't fit {words(s.sizes)}")
+  let wide = 1
+  for i in 1..length(s.sizes)
+    if s.sizes[i] != t.sizes[i]
+      stop(f"rows of {words(t.sizes)} don't fit {words(s.sizes)}")
+    wide *= s.sizes[i]
+  if from < 0 or from + s.sizes[0] > length(order)
+    stop(f"{s.sizes[0]} rows from {from} on are more than the {length(order)} in the order")
+  for i in 0..s.sizes[0]
+    let row = order[from + i]
+    if row < 0 or row >= t.sizes[0]
+      stop(f"there is no row {row} in {words(t.sizes)}")
+    copy_row(s.numbers, i * wide, t.numbers, row * wide, wide)
+
+# The ints from 0 up to, but not including, `count`, in a random order. The same seed always gives the same one.
+fn shuffled(count: int, seed: int) -> [int]
+  let out: [int] = []
+  for i in 0..count
+    push(out, i)
+  let r = first_of(seed)
+  let i = count - 1
+  while i > 0
+    r = next_of(r)
+    let other = shift_right(bits_of(r) * (i + 1), 24)
+    let here = out[i]
+    out[i] = out[other]
+    out[other] = here
+    i -= 1
+  return out
+
+# Works out all steps, from the first to the last.
+fn forward(p: Plan)
+  for s in p.steps
+    run_step(p, s)
+
+# Works out how much `loss` changes with each weight, from the last step to the first. `loss` is a step with one number, and `forward` comes first.
+# The slopes of the last time are gone after that.
+fn backward(p: Plan, loss: int)
+  let last = step_at(p, loss)
+  if length(last.numbers) != 1
+    stop(f"slopes need a loss with one number, and not {words(last.sizes)}")
+  if not last.learns
+    stop("the loss doesn't depend on any weight")
+  prepare(p, loss)
+  last.slopes[0] = 1.0
+  last.blank = false
+  let n = loss
+  while n >= 0
+    if p.steps[n].reached
+      step_back(p, p.steps[n])
+    n -= 1
+
+# Optimizers change all weights a little, so that the loss gets smaller. `backward` comes first, and `rate` says how far to go.
+
+# Goes straight down.
+fn descend(p: Plan, rate: number)
+  for s in p.steps
+    if s.weight and length(s.slopes) > 0
+      go_down(s.numbers, s.slopes, rate)
+
+fn new_adam(p: Plan) -> Adam
+  let out = Adam()
+  for s in p.steps
+    if s.weight
+      push(out.means, filled(length(s.numbers), 0.0))
+      push(out.squares, filled(length(s.numbers), 0.0))
+  return out
+
+# Adam, as in PyTorch: each weight goes about as far as `rate`, in the direction that its slopes had lately. 0.001 is a good start.
+fn adam_step(p: Plan, adam: Adam, rate: number)
+  adam.rounds += 1
+  let first = 1.0 - number(power_of(0.9, adam.rounds))
+  let second = 1.0 - number(power_of(0.999, adam.rounds))
+  let i = 0
+  for s in p.steps
+    if s.weight
+      if i >= length(adam.means) or length(adam.means[i]) != length(s.numbers)
+        stop("this Adam was made for another plan, or before its last weight")
+      if length(s.slopes) > 0
+        go_adam(s.numbers, s.slopes, adam.means[i], adam.squares[i], rate / first, 1.0 / sqrt(second))
+      i += 1
+
+# Files
+
+# Writes all weights into a file, in the order in which the plan got them. A file that is there already stays whole until the new one is complete.
+fn save(p: Plan, path: text) or mistake
+  try write_weights(p, path + ".new")
+  try rename_file(path + ".new", path)
+
+# Reads weights that `save` wrote. The plan needs weights of the same sizes, and stays as it is when something doesn't fit.
+fn load(p: Plan, path: text) or mistake
+  let raw = try file_bytes(path)
+  try unpack_weights(p, raw)
+
+# What came out of a step.
+fn value(p: Plan, n: int) -> Tensor
+  let s = step_at(p, n)
+  return Tensor(numbers=copy(s.numbers), sizes=copy(s.sizes))
+
+# How much the loss changes with each number of a step: a slope of 2 means that a little more there is twice as much more loss. They are 0 for
+# what the loss doesn't depend on.
+fn slope(p: Plan, n: int) -> Tensor
+  let s = step_at(p, n)
+  if not s.learns
+    stop(f"step {n} doesn't depend on a weight, so it has no slopes")
+  if length(s.slopes) != length(s.numbers)
+    return zeros(s.sizes)
+  return Tensor(numbers=copy(s.slopes), sizes=copy(s.sizes))
+
+# Sizes
+
+fn count_of(sizes: [int]) -> int
+  let n = 1
+  for size in sizes
+    if size < 0
+      stop(f"a size can't be below 0, as in {words(sizes)}")
+    n *= size
+  return n
+
+fn checked_fit(a: [int], b: [int]) -> Fit
+  let fit = fit_of(a, b)
+  if not fit.fits
+    stop(f"{words(a)} and {words(b)} don't fit together")
+  return fit
+
+fn check_size(sizes: [int], which: int)
+  if which < 0 or which >= length(sizes)
+    stop(f"{words(sizes)} has no size {which}")
+
+fn check_reshape(from: [int], to: [int])
+  if count_of(from) != count_of(to)
+    stop(f"{words(from)} can't become {words(to)}")
+
+fn check_turn(sizes: [int])
+  if length(sizes) != 2
+    stop(f"only a table can be turned, and not {words(sizes)}")
+
+fn sizes_without(sizes: [int], which: int) -> [int]
+  let out = copy(sizes)
+  remove(out, which)
+  return out
+
+fn last_of(sizes: [int]) -> int
+  if length(sizes) == 0
+    stop("softmax needs at least one size")
+  return sizes[length(sizes) - 1]
+
+fn words(sizes: [int]) -> text
+  if length(sizes) == 0
+    return "a single number"
+  let out: [text] = []
+  for size in sizes
+    push(out, text(size))
+  return join(out, " by ")
+
+fn stop(why: text)
+  print_error("LEM: " + why)
+  exit(1)
+
+# The graphics card. It works on lists in memory of its own, so a program copies tables there, multiplies them, and copies back what it needs:
+#
+#   let card = try lem.open_card()
+#   let a = try lem.to_card(card, x)
+#   let b = try lem.to_card(card, y)
+#   let out = try lem.card_table(card, 1000, 500)
+#   try lem.dot_on_card(card, out, a, b)
+#   print(lem.show(try lem.from_card(card, out)))
+#   lem.close_card(card)
+#
+# On a card of Nvidia, LEM multiplies very large tables with cuBLAS, if it finds it: in the folder that the environment says in LEM_CUBLAS, where the
+# system looks for libraries, or in the folder of CUDA. LEM_CUBLAS=off turns that off.
+#
+# Cards may round in their own way, so the last digits can differ from `dot`.
+
+# An open card. `name` is what its maker calls it, and the rest is for LEM. The card owns its lists, kernels and jobs. A program knows them by their
+# places in here, which stay the same until they are dropped.
+record Card
+  name="" instance=0 device=0 queue=0 family=0 own_memory=0 shared_memory=0 pool=0 commands=0 most_groups=0 most_shared=0 most_in_group=0 waits=0
+  way=-1 dot_kernels=-1 small_kernels=-1 physical=0 vendor=0 can_share=false asked_cuda=false cuda:Cuda
+  large=0 share_from=8000000 cublas_from=6000000000
+  lists:[CardList] kernels:[Kernel] jobs:[Job] dots:[Dot]
+
+# A list on the card, with `size` bytes. `place` is where the processor sees it, or 0 when it can't. `read` and `changed` say after which
+# wait a job last did that.
+record CardList buffer=0 memory=0 place=0 size=0 read=0 changed=0 seen=0 handle=0 room=0
+
+# CUDA and cuBLAS, when they are there: the addresses of their functions, and what they opened. `cuda.na` has the rest.
+record Cuda
+  reserve=0 create=0 map=0 allow=0 export_it=0 unmap=0 release=0 free=0 wait=0 use_it=0 leave=0 multiply=0 close=0
+  device=-1 context=0 blas=0 rights=0
+
+# A finished kernel. `shares` says for each `bind` whether it is a record that the program hands over, and not a list.
+record Kernel pipeline=0 layout=0 set_layout=0 group=64 shares:[bool] changes:[bool]
+
+# A kernel with its lists, ready to start as often as needed. A multiplication also has the numbers of its `DotPlan` in `sizes`, for cuBLAS.
+record Job pipeline=0 layout=0 pool=0 set=0 groups=0 lists:[int] changes:[bool] sizes:[int]
+
+# A table on the card. In `list`, its rows and columns are filled up with zeros to a multiple of 16.
+record CardTable list=0 rows=0 columns=0
+
+# A multiplication that was done before, so that the next one with the same tables needs no new job.
+record Dot out=0 a=0 b=0 plan=0 job=0
+
+# Opens the fastest card. It fails when there is none that Vulkan can use.
+fn open_card() -> Card or mistake
+  return try best_card()
+
+# Gives back everything that the card holds. Nothing can use the card after that.
+fn close_card(card: Card)
+  shut_card(card)
+
+# A list for `size` bytes, with anything in it. `shared` is for a small one that the program fills itself, such as the record for a `bind`.
+fn new_list(card: Card, size: int, shared: bool) -> int or mistake
+  if size < 0
+    stop(f"a list can't have {size} bytes")
+  return try memory_of(card, size, shared)
+
+fn drop_list(card: Card, list: int)
+  # Another list can get this place, and then an old job would be wrong.
+  let i = length(card.dots) - 1
+  while i >= 0
+    let d = card.dots[i]
+    if d.out == list or d.a == list or d.b == list
+      let job = d.job
+      let plan = d.plan
+      remove(card.dots, i)
+      drop_the_job(card, job)
+      drop_memory(card, plan)
+    i -= 1
+  drop_memory(card, list)
+
+# Copies numbers to the front of a list, and back from there.
+fn fill_list(card: Card, list: int, x: [number]) or mistake
+  try numbers_in(card, list, x)
+
+fn read_list(card: Card, list: int, x: [number]) or mistake
+  try numbers_out(card, list, x)
+
+# Copies a block into a `shared` list.
+fn fill_shared(card: Card, list: int, block: bytes)
+  let l = list_at(card, list)
+  if l.place == 0 or length(block) > l.size
+    stop(f"{length(block)} bytes need a shared list that has room for them")
+  c_bytes_in(l.place, block, length(block))
+
+# Gets a kernel ready: `code` is `spirv(name)` of a `compute fn`, or SPIR-V from elsewhere. `shares` has one item for each `bind`, from 0 on. It is
+# true for a record, and false for a list.
+fn new_kernel(card: Card, code: text, name: text, shares: [bool]) -> int or mistake
+  return try make_kernel(card, code, name, shares)
+
+# A kernel for these lists, to be run for 0 up to `count`. It starts whole groups, of 64 or what the
+# kernel says after `of`, so the kernel has to leave out those from `count` on.
+fn new_job(card: Card, kernel: int, lists: [int], count: int) -> int or mistake
+  return try make_job(card, kernel, lists, count)
+
+fn drop_job(card: Card, job: int)
+  drop_the_job(card, job)
+
+# Runs these jobs and waits until all are done. What comes out is the same as one after the other. Jobs that don't need each other's results can run at
+# the same time, so it helps to put those next to each other.
+fn run_on_card(card: Card, jobs: [int]) or mistake
+  try run_jobs(card, jobs)
+
+fn up_to(n: int, by: int) -> int
+  return (n + by - 1) // by * by
+
+# A table on the card, with anything in it.
+fn card_table(card: Card, rows: int, columns: int) -> CardTable or mistake
+  if rows < 1 or columns < 1
+    stop(f"a table on the card can't have {rows} rows and {columns} columns")
+  let list = try memory_of(card, up_to(rows, 16) * up_to(columns, 16) * 4, false)
+  return CardTable(list=list, rows=rows, columns=columns)
+
+fn to_card(card: Card, t: Tensor) -> CardTable or mistake
+  if length(t.sizes) != 2
+    stop(f"{words(t.sizes)} isn't a table")
+  let out = try card_table(card, t.sizes[0], t.sizes[1])
+  let wide = up_to(out.columns, 16)
+  let all = filled(up_to(out.rows, 16) * wide, 0.0)
+  for r in 0..out.rows
+    copy_row(all, r * wide, t.numbers, r * out.columns, out.columns)
+  try numbers_in(card, out.list, all)
+  return out
+
+fn from_card(card: Card, t: CardTable) -> Tensor or mistake
+  let wide = up_to(t.columns, 16)
+  let all = filled(up_to(t.rows, 16) * wide, 0.0)
+  try numbers_out(card, t.list, all)
+  let out = zeros([t.rows, t.columns])
+  for r in 0..t.rows
+    copy_row(out.numbers, r * t.columns, all, r * wide, t.columns)
+  return out
+
+fn drop_table(card: Card, t: CardTable)
+  drop_list(card, t.list)
+
+# Multiplies two tables on the card. `out` can't be one of them.
+fn dot_on_card(card: Card, out: CardTable, a: CardTable, b: CardTable) or mistake
+  try run_jobs(card, [try dot_job(card, out, a, b)])
+
+# The job for `dot_on_card`, for programs that run several at once.
+fn dot_job(card: Card, out: CardTable, a: CardTable, b: CardTable) -> int or mistake
+  if a.columns != b.rows or out.rows != a.rows or out.columns != b.columns
+    stop(f"{a.rows} by {a.columns} times {b.rows} by {b.columns} doesn't give {out.rows} by {out.columns}")
+  if out.list == a.list or out.list == b.list
+    stop("a table can't be multiplied into itself")
+  for d in card.dots
+    if d.out == out.list and d.a == a.list and d.b == b.list
+      return d.job
+  let plan = try memory_of(card, 32, true)
+  let job = try table_job(card, plan, out.list, a.list, b.list, a.rows, a.columns, b.columns, 0, false)
+  push(card.dots, Dot(out=out.list, a=a.list, b=b.list, plan=plan, job=job))
+  return job
+
+# A multiplication with the sizes of the result and the count of steps. `turned` and `more` are those of `DotPlan`, which goes into the list `plan`.
+fn table_job(card: Card, plan: int, out: int, a: int, b: int, rows: int, inner: int, wide: int, turned: int, more: bool) -> int or mistake
+  if card.dot_kernels < 0
+    if card.most_in_group < 256 or card.most_shared < 32768
+      fail "this card shares too little memory inside a group to multiply tables."
+    let first = try make_kernel(card, spirv(multiply_blocks), "multiply_blocks", [true, false, false, false])
+    try make_kernel(card, spirv(multiply_small_blocks), "multiply_small_blocks", [true, false, false, false])
+    card.dot_kernels = first
+  let small = up_to(rows, 16) * up_to(wide, 16) < many_places
+  let sizes = bytes(32)
+  put_int32(sizes, 0, up_to(rows, 16))
+  put_int32(sizes, 4, up_to(inner, 16))
+  put_int32(sizes, 8, up_to(wide, 16))
+  put_int32(sizes, 12, turned)
+  if more
+    put_int32(sizes, 16, 1)
+  fill_shared(card, plan, sizes)
+  let kernel = card.dot_kernels
+  if small
+    kernel += 1
+  let job = try make_job(card, kernel, [plan, a, b, out], starts_of(up_to(rows, 16), up_to(wide, 16), small))
+  for i in 0..5
+    push(card.jobs[job].sizes, get_int32(sizes, i * 4))
+  return job
+
+# Training on the card. The plan is the same as on the processor. The card gets a copy of its weights, and all examples at once:
+#
+#   let training = try lem.training_on_card(card, plan, loss)
+#   try lem.examples_on_card(card, training, plan, x, pictures)
+#   try lem.examples_on_card(card, training, plan, answers, digits)
+#   print(try lem.train_on_card(card, training, order, 0, 900, 0.001))
+#   try lem.weights_from_card(card, training, plan)
+#
+# It can do every step but three kinds: a pair where a single column is used for all columns, or where both sizes differ from the result, `sum_over_step`
+# for more than two sizes, and a `choice_step` that isn't the loss itself. `training_on_card` says so. The weights change with Adam.
+
+# `numbers` and `slopes` have the list of each step, or -1. `start` has the jobs that fetch the examples, and `jobs` the others of a round. `rows` is how
+# many examples a round takes, and `at_once` how many rounds start together. `turns` has what is different from round to round, and `now` that of this one.
+record CardTraining
+  loss=0 rows=0 examples=0 rounds=0 at_once=1 now=0 turns=0 losses=-1 order=-1 chooses=false
+  numbers:[int] slopes:[int] weights:[int] lists:[int] all_jobs:[int] start:[int] jobs:[int]
+
+fn training_on_card(card: Card, p: Plan, loss: int) -> CardTraining or mistake
+  return try build_training(card, p, loss)
+
+# All examples for an input, of which each round takes as many rows as the input has. `train_on_card` says which.
+fn examples_on_card(card: Card, t: CardTraining, p: Plan, n: int, examples: Tensor) or mistake
+  try add_examples(card, t, p, n, examples)
+
+# Trains for so many rounds, each with the next examples that `order` names from `from` on. Gives back the loss of the last round, before its change.
+fn train_on_card(card: Card, t: CardTraining, order: [int], from: int, rounds: int, rate: number) -> number or mistake
+  return try train_rounds(card, t, order, from, rounds, rate)
+
+# Copies the weights back into the plan, to use or `save` them.
+fn weights_from_card(card: Card, t: CardTraining, p: Plan) or mistake
+  for n in t.weights
+    let s = p.steps[n]
+    let wide = wide_of(s.sizes)
+    let all = filled(places_of(s.sizes) * 4, 0.0)
+    try numbers_out(card, t.numbers[n], all)
+    for r in 0..length(s.numbers) // wide
+      copy_row(s.numbers, r * wide, all, r * up_to(wide, 16), wide)
+
+fn drop_training(card: Card, t: CardTraining)
+  for job in t.all_jobs
+    drop_job(card, job)
+  for list in t.lists
+    drop_memory(card, list)
+  clear(t.all_jobs)
+  clear(t.lists)

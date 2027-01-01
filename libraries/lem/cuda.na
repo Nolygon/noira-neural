@@ -1,0 +1,294 @@
+# cuBLAS, the library of Nvidia that multiplies tables, for very large ones on Nvidia's cards. PyTorch uses it too.
+#
+# A PC may not have it, so LEM looks for it while it runs, and uses its own kernels when something is missing. cuBLAS works with CUDA, and everything else
+# here with Vulkan, so a large list gets memory from CUDA that Vulkan can use as well. Nothing is copied between the two, but each waits for the other.
+use lem
+use card
+
+library "kernel32.dll"
+  fn win_open(path: text, no: int, how: int32) -> int = "LoadLibraryExA"
+  fn win_find(library: int, name: text) -> int = "GetProcAddress"
+  fn win_close(handle: int) -> int32 = "CloseHandle"
+
+library "advapi32.dll"
+  fn win_rights(words: text, form: int32, out: bytes, no: int) -> int32 = "ConvertStringSecurityDescriptorToSecurityDescriptorA"
+
+library "libc.so.6", "libSystem.B.dylib"
+  fn unix_open(path: text, how: int32) -> int = "dlopen"
+  fn unix_find(library: int, name: text) -> int = "dlsym"
+
+library
+  fn cu_with_int(at: int, n: int32) -> int32 = at
+  fn cu_with_long(at: int, n: int) -> int32 = at
+  fn cu_out(at: int, out: bytes) -> int32 = at
+  fn cu_out_int(at: int, out: bytes, n: int32) -> int32 = at
+  fn cu_wait(at: int) -> int32 = at
+  fn cu_reserve(at: int, out: bytes, size: int, step: int, place: int, how: int) -> int32 = at
+  fn cu_create(at: int, out: bytes, size: int, prop: bytes, how: int) -> int32 = at
+  fn cu_map(at: int, place: int, size: int, from: int, handle: int, how: int) -> int32 = at
+  fn cu_allow(at: int, place: int, size: int, who: bytes, count: int) -> int32 = at
+  fn cu_export(at: int, out: bytes, handle: int, kind: int32, how: int) -> int32 = at
+  fn cu_range(at: int, place: int, size: int) -> int32 = at
+  fn blas_dot(at: int, blas: int, turn_first: int32, turn_second: int32, m: int32, n: int32, k: int32, one: bytes, a: int, step_first: int32, b: int, step_second: int32, more: bytes, c: int, step_out: int32) -> int32 = at
+  fn vk_about_more(at: int, card: int, out: bytes) = at
+
+const nvidia = 4318
+
+fn open_library(path: text) -> int
+  if platform() == "windows"
+    # With 8, the other files that it needs are looked for next to it, which only works for a whole path.
+    if contains(path, "\\") or contains(path, "/")
+      return win_open(path, 0, 8)
+    return win_open(path, 0, 0)
+  else
+    return unix_open(path, 2)
+
+fn find_in(library: int, name: text) -> int
+  if library == 0
+    return 0
+  if platform() == "windows"
+    return win_find(library, name)
+  else
+    return unix_find(library, name)
+
+fn wants_cuda(c: Card) -> bool
+  let where = environment("LEM_CUBLAS")
+  return where != "off" and (c.vendor == nvidia or where != "")
+
+# What Vulkan has to be able to do, or "" when a system can't.
+fn sharing_word() -> text
+  if platform() == "windows"
+    return "VK_KHR_external_memory_win32"
+  if platform() == "linux"
+    return "VK_KHR_external_memory_fd"
+  return ""
+
+fn open_cublas() -> int
+  let names = ["libcublas.so.13", "libcublas.so.12"]
+  let inside = ["/lib64/", "/lib/"]
+  if platform() == "windows"
+    names = ["cublas64_13.dll", "cublas64_12.dll"]
+    inside = ["\\bin\\x64\\", "\\bin\\"]
+  let folders = [""]
+  let where = environment("LEM_CUBLAS")
+  if where != ""
+    if platform() == "windows"
+      insert(folders, 0, where + "\\")
+    else
+      insert(folders, 0, where + "/")
+  let home = environment("CUDA_PATH")
+  if home != ""
+    for part in inside
+      push(folders, home + part)
+  for folder in folders
+    for name in names
+      if folder == "" or exists(folder + name)
+        # cuBLAS opens its second file by its name only, which works once it's open already.
+        if folder != ""
+          open_library(folder + replace(name, "cublas", "cublasLt"))
+        let found = open_library(folder + name)
+        if found != 0
+          return found
+  return 0
+
+# Gets CUDA and cuBLAS ready, once. `c.cuda` stays empty when they can't be used.
+fn start_cuda(c: Card)
+  if c.asked_cuda
+    return
+  c.asked_cuda = true
+  if not c.can_share
+    return
+  let system = "libcuda.so.1"
+  if platform() == "windows"
+    system = "nvcuda.dll"
+  let driver = open_library(system)
+  if driver == 0
+    return
+  let blas = open_cublas()
+  if blas == 0
+    return
+  let u = Cuda()
+  u.reserve = find_in(driver, "cuMemAddressReserve")
+  u.create = find_in(driver, "cuMemCreate")
+  u.map = find_in(driver, "cuMemMap")
+  u.allow = find_in(driver, "cuMemSetAccess")
+  u.export_it = find_in(driver, "cuMemExportToShareableHandle")
+  u.unmap = find_in(driver, "cuMemUnmap")
+  u.release = find_in(driver, "cuMemRelease")
+  u.free = find_in(driver, "cuMemAddressFree")
+  u.wait = find_in(driver, "cuCtxSynchronize")
+  u.use_it = find_in(driver, "cuCtxSetCurrent")
+  u.leave = find_in(driver, "cuDevicePrimaryCtxRelease_v2")
+  u.multiply = find_in(blas, "cublasSgemm_v2")
+  u.close = find_in(blas, "cublasDestroy_v2")
+  let first = find_in(driver, "cuInit")
+  let enter = find_in(driver, "cuDevicePrimaryCtxRetain")
+  let open = find_in(blas, "cublasCreate_v2")
+  for at in [u.reserve, u.create, u.map, u.allow, u.export_it, u.unmap, u.release, u.free, u.wait, u.use_it, u.leave, u.multiply, u.close, first, enter, open]
+    if at == 0
+      return
+  if cu_with_int(first, 0) != 0
+    return
+  u.device = same_card(c, driver)
+  let out = bytes(8)
+  if u.device < 0 or cu_out_int(enter, out, u.device) != 0
+    return
+  u.context = get64(out, 0)
+  if cu_with_long(u.use_it, u.context) != 0 or cu_out(open, out) != 0
+    cu_with_int(u.leave, u.device)
+    return
+  u.blas = get64(out, 0)
+  c.cuda = u
+
+# The number that CUDA has for the card that Vulkan uses, or -1. With several cards, both give each one the same 16 bytes.
+fn same_card(c: Card, driver: int) -> int
+  let out = bytes(16)
+  let count = find_in(driver, "cuDeviceGetCount")
+  let get = find_in(driver, "cuDeviceGet")
+  if count == 0 or get == 0 or cu_out(count, out) != 0
+    return -1
+  let many = get_int32(out, 0)
+  let ours = bytes(64)
+  if many > 1
+    let about = find_in(driver, "cuDeviceGetUuid_v2")
+    let more = vk_function(c.instance, "vkGetPhysicalDeviceProperties2")
+    if about == 0 or more == 0
+      return -1
+    put_int32(ours, 0, 1000071004)
+    let all = bytes(1200)
+    put_int32(all, 0, 1000059001)
+    put64(all, 8, place(ours))
+    vk_about_more(more, c.physical, all)
+    for i in 0..many
+      if cu_out_int(get, out, i) == 0
+        let device = get_int32(out, 0)
+        if cu_out_int(about, out, device) == 0 and get64(out, 0) == get64(ours, 16) and get64(out, 8) == get64(ours, 24)
+          return device
+    return -1
+  if many < 1 or cu_out_int(get, out, 0) != 0
+    return -1
+  return get_int32(out, 0)
+
+# Memory for a large list that both can use. `l.seen` is its address for CUDA, and stays 0 when this doesn't work. Gives back what Vulkan needs to open it.
+fn cuda_memory(c: Card, l: CardList, size: int) -> int
+  let u = c.cuda
+  if not u
+    return 0
+  let kind = 1
+  let prop = bytes(32)
+  put_int32(prop, 0, 1)
+  put_int32(prop, 8, 1)
+  put_int32(prop, 12, u.device)
+  let object = bytes(48)
+  let out = bytes(8)
+  if platform() == "windows"
+    kind = 2
+    # Windows wants to hear who may open it.
+    if u.rights == 0
+      if win_rights("D:P(OA;;GARCSDWDWOCCDCLCSWLODTWPRPCRFA;;;WD)", 1, out, 0) == 0
+        return 0
+      u.rights = get64(out, 0)
+    put_int32(object, 0, 48)
+    put64(object, 32, u.rights)
+    put64(prop, 16, place(object))
+  put_int32(prop, 4, kind)
+  # CUDA gives memory in steps of 2 MB.
+  let room = up_to(size, 2097152)
+  cu_with_long(u.use_it, u.context)
+  if cu_reserve(u.reserve, out, room, 0, 0, 0) != 0
+    return 0
+  let at = get64(out, 0)
+  if cu_create(u.create, out, room, prop, 0) != 0
+    cu_range(u.free, at, room)
+    return 0
+  let handle = get64(out, 0)
+  if cu_map(u.map, at, room, 0, handle, 0) != 0
+    cu_with_long(u.release, handle)
+    cu_range(u.free, at, room)
+    return 0
+  l.seen = at
+  l.handle = handle
+  l.room = room
+  let who = bytes(12)
+  put_int32(who, 0, 1)
+  put_int32(who, 4, u.device)
+  put_int32(who, 8, 3)
+  put64(out, 0, 0)
+  if cu_allow(u.allow, at, room, who, 1) != 0 or cu_export(u.export_it, out, handle, kind, 0) != 0
+    drop_cuda_memory(c, l)
+    return 0
+  return get64(out, 0)
+
+# Vulkan has opened the memory, or couldn't. On Windows, the handle that was for this is still there.
+fn close_handle(handle: int)
+  if platform() == "windows"
+    if handle != 0
+      win_close(handle)
+
+fn drop_cuda_memory(c: Card, l: CardList)
+  let u = c.cuda
+  if not u
+    return
+  if l.seen == 0
+    return
+  cu_with_long(u.use_it, u.context)
+  cu_wait(u.wait)
+  cu_range(u.unmap, l.seen, l.room)
+  cu_with_long(u.release, l.handle)
+  cu_range(u.free, l.seen, l.room)
+  l.seen = 0
+  l.handle = 0
+  l.room = 0
+
+# Whether cuBLAS is the better one for a job.
+fn goes_to_cublas(c: Card, j: Job) -> bool
+  if length(j.sizes) == 0 or not c.cuda
+    return false
+  if j.sizes[0] * j.sizes[1] * j.sizes[2] < c.cublas_from
+    return false
+  for i in 1..4
+    if c.lists[j.lists[i]].seen == 0
+      return false
+  return true
+
+# Multiplies with cuBLAS. It lays columns side by side where LEM has rows, so the two tables change places, and a table counts as turned when it is for
+# LEM too. Says whether it worked.
+fn run_cublas(c: Card, j: Job) -> bool
+  let u = c.cuda
+  if not u
+    return false
+  let rows = j.sizes[0]
+  let inner = j.sizes[1]
+  let wide = j.sizes[2]
+  let one = bytes(4)
+  put_number(one, 0, 1.0)
+  let more = bytes(4)
+  if j.sizes[4] == 1
+    put_number(more, 0, 1.0)
+  let turn_a = 0
+  let wide_a = inner
+  if j.sizes[3] == 1
+    turn_a = 1
+    wide_a = rows
+  let turn_b = 0
+  let wide_b = wide
+  if j.sizes[3] == 2
+    turn_b = 1
+    wide_b = inner
+  cu_with_long(u.use_it, u.context)
+  return blas_dot(u.multiply, u.blas, turn_b, turn_a, wide, rows, inner, one, c.lists[j.lists[2]].seen, wide_b, c.lists[j.lists[1]].seen, wide_a, more, c.lists[j.lists[3]].seen, wide) == 0
+
+fn wait_for_cublas(c: Card) -> bool
+  let u = c.cuda
+  if not u
+    return true
+  return cu_wait(u.wait) == 0
+
+fn stop_cuda(c: Card)
+  let u = c.cuda
+  if not u
+    return
+  cu_with_long(u.use_it, u.context)
+  cu_with_long(u.close, u.blas)
+  cu_with_int(u.leave, u.device)
+  c.cuda = none

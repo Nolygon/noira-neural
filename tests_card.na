@@ -1,0 +1,70 @@
+# Tests for the graphics card. They need Vulkan, which can be one in software, such as Mesa's.
+use neural
+
+# The processor rounds the numbers between the layers for formats with fewer bits, and the card doesn't.
+fn test_card_like_processor()
+  for name in ["f32", "f16"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let card = neural.new_talk(model, 0)
+    try neural.use_card(model, card)
+    try both_say_the_same(model, neural.new_talk(model, 0), model, card)
+
+# So those formats are compared with the same weights as 32-bit numbers.
+fn test_packed_like_unpacked()
+  let model = try neural.open_model("tests/q4_k_m.gguf")
+  let packed = neural.new_talk(model, 0)
+  try neural.use_card(model, packed)
+  let other = try neural.open_model("tests/q4_k_m.gguf")
+  other.unpacks = true
+  let plain = neural.new_talk(other, 0)
+  try neural.use_card(other, plain)
+  try both_say_the_same(model, packed, other, plain)
+
+fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.Model, other: neural.Talk) or mistake
+  let all = neural.tokens_of(model, "the cat and the dog went up the hill to look at the sea, and then the cat went home again")
+  expect(length(all) > 34)
+  # Several words together, then one alone, then the rest.
+  for part in [slice(all, 0, 33), [all[33]], slice(all, 34, length(all))]
+    try neural.tell_tokens(model, one, part)
+    try neural.tell_tokens(other_model, other, part)
+    expect(one.used == other.used and one.told == other.told)
+    for i in 0..model.words
+      expect(abs(one.scores[i] - other.scores[i]) < 0.001)
+
+# Words that go through the card together have to give what they give one after the other.
+fn test_together_or_alone()
+  for name in ["f32", "q4_k_m"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let all = neural.tokens_of(model, "the cat and the dog went up the hill")
+    let together = neural.new_talk(model, 0)
+    try neural.use_card(model, together)
+    try neural.tell_tokens(model, together, all)
+    let alone = neural.new_talk(model, 0)
+    try neural.use_card(model, alone)
+    for token in all
+      try neural.tell_tokens(model, alone, [token])
+    for i in 0..model.words
+      expect(abs(together.scores[i] - alone.scores[i]) < 0.001)
+
+fn test_answer_on_card()
+  let model = try neural.open_model("tests/f16.gguf")
+  let answers: [text] = []
+  for card in [false, true]
+    let talk = neural.new_talk(model, 0)
+    if card
+      try neural.use_card(model, talk)
+    talk.most = 40
+    try neural.tell(model, talk, "the cat and the cat")
+    let all = ""
+    while neural.next_piece(model, talk)
+      all += talk.piece
+    expect(talk.trouble == "")
+    push(answers, all)
+  expect(answers[0] == answers[1])
+
+fn test_card_refuses()
+  let model = try neural.open_model("tests/hybrid.gguf")
+  neural.use_card(model, neural.new_talk(model, 0)) else problem
+    expect(contains(problem.message, "keep a state"))
+    return
+  expect(false)

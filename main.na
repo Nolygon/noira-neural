@@ -30,7 +30,7 @@ fn main()
   else
     stop(f"there is no command `{words[0]}`.\n\n{usage()}", 2)
 
-record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper=""
+record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper="" card=false
 
 fn usage() -> text
   let out = "usage: noira-neural chat MODEL.gguf \"QUESTION\"       answers. Without a question, it asks for one after the other"
@@ -44,6 +44,7 @@ fn usage() -> text
   out += "\n  --room 2048   how many tokens the whole conversation can have"
   out += "\n  --helper SMALL.gguf   a smaller model with the same tokens, which guesses what this one will say. The answer stays the same"
   out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
+  out += "\n  --card        lets the graphics card do the work, through Vulkan. Files named Q4_K_M take the least memory there"
   out += "\n  --speed       says at the end how long it took"
   return out
 
@@ -58,6 +59,8 @@ fn options_in(words: [text]) -> Options or mistake
     let word = words[i]
     if word == "--speed"
       o.speed = true
+    else if word == "--card"
+      o.card = true
     else if word == "--no-guesses"
       o.guesses = false
     else if word == "--helper"
@@ -105,12 +108,18 @@ fn show_tokens(m: neural.Model, what: text)
 
 fn show_scores(m: neural.Model, o: Options) or mistake
   let talk = neural.new_talk(m, o.room)
+  if o.card
+    try neural.use_card(m, talk)
   try neural.tell(m, talk, o.what)
   for choice in neural.best(talk, 10)
     print(f"{choice.token} {choice.score}")
 
 fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
   let talk = neural.new_talk(m, o.room)
+  if o.card
+    let name = try neural.use_card(m, talk)
+    if o.speed
+      print_error(f"works on {name}")
   talk.heat = o.heat
   talk.seed = o.seed
   talk.guesses = o.guesses
@@ -144,6 +153,8 @@ fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
       write(talk.piece)
       flush()
     print("")
+    if talk.trouble != ""
+      fail talk.trouble
     if o.speed
       let took = clock() - start - read
       print_error(f"opened in {opened // 1000} ms. Read {count} tokens at {speed(count, read)} a second, wrote {talk.said} at {speed(talk.said, took)}.")

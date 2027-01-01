@@ -1,0 +1,275 @@
+# Kernels for training on a graphics card, all but the multiplication of tables.
+#
+# They work on whole lists of `vec4`, also on the zeros that fill a table up to a multiple of 16. What they do there leaves the slopes at 0, so the
+# weights in those places stay 0.
+
+# What a kernel needs to know about its lists. `places` counts `vec4`, `wide` those in a row, and `rows` and `columns` are the sizes without zeros around.
+# `partner` is 1 for a second list of the same sizes, 2 for one with a single row, which is used for every row, and 3 for a single number. `way`
+# chooses what to do.
+record SmallPlan places=0 wide=0 rows=0 columns=0 partner=0 way=0 cut=0 more=0
+
+bind small: SmallPlan at 0
+bind first: [vec4] at 1
+bind second: [vec4] at 2
+bind result: [vec4] at 3
+
+# 1 for each number of a `vec4` that is in the table, and 0 for those that fill it up.
+shader fn inside(index: int) -> vec4
+  if index // small.wide >= small.rows
+    return vec4(0.0)
+  let left_over = small.columns - index % small.wide * 4
+  return vec4(pick(left_over > 0, 1.0, 0.0), pick(left_over > 1, 1.0, 0.0), pick(left_over > 2, 1.0, 0.0), pick(left_over > 3, 1.0, 0.0))
+
+# What the second list has for a place of the first one.
+shader fn partner_at(index: int) -> vec4
+  if small.partner == 1
+    return second[index]
+  if small.partner == 2
+    return second[index % small.wide]
+  return vec4(second[0].x)
+
+# The same to divide by, with 1 where there is nothing, because 0 by 0 isn't a number.
+shader fn under_at(index: int) -> vec4
+  let here = inside(index)
+  return partner_at(index) * here + vec4(1.0) - here
+
+# A list with its partner: `way` 0 adds, 1 subtracts, 2 multiplies and 3 divides. With `more` 1 the partner is the first of the two. With `cut` 1, numbers
+# below 0 become 0 after that, and then the next step is `relu`. So one kernel does two steps, and the numbers go through the card's memory once. Without
+# a partner only the cut is left.
+compute fn join_lists(index: int)
+  if index >= small.places
+    return
+  let x = first[index]
+  if small.partner > 0
+    if small.way == 0
+      x = x + partner_at(index)
+    else if small.way == 1
+      x = x - partner_at(index)
+      if small.more == 1
+        x = vec4(0.0) - x
+    else if small.way == 2
+      x = x * partner_at(index)
+    else if small.more == 1
+      let here = inside(index)
+      x = partner_at(index) * here / (x * here + vec4(1.0) - here)
+    else
+      x = x / under_at(index)
+  if small.cut == 1
+    x = max(x, vec4(0.0))
+  result[index] = x
+
+# Hands slopes, in `first`, back to what a step was made of. `way` 0 hands them on as they are, 1 turns their sign, 2 multiplies with the partner, 3
+# leaves only those where the partner is above 0, 4 divides by the partner, and 5 does that and turns the sign.
+compute fn hand_back(index: int)
+  if index >= small.places
+    return
+  let x = first[index]
+  if small.way == 1
+    x = vec4(0.0) - x
+  else if small.way == 2
+    x = x * partner_at(index)
+  else if small.way == 3
+    let y = second[index]
+    x = vec4(pick(y.x > 0.0, x.x, 0.0), pick(y.y > 0.0, x.y, 0.0), pick(y.z > 0.0, x.z, 0.0), pick(y.w > 0.0, x.w, 0.0))
+  else if small.way > 3
+    x = x / under_at(index)
+    if small.way == 5
+      x = vec4(0.0) - x
+  if small.more == 1
+    x = x + result[index]
+  result[index] = x
+
+# Adds up each column, for a partner with a single row and for `sum_over`. Before that, `way` 1 turns the sign, and 2 multiplies with the partner. The
+# other rows of the result stay 0.
+compute fn sum_columns(index: int)
+  if index >= small.wide * 16
+    return
+  let sum = vec4(0.0)
+  if index < small.wide
+    for r in 0..small.rows
+      let x = first[r * small.wide + index]
+      if small.way == 2
+        x = x * second[r * small.wide + index]
+      sum += x
+    if small.way == 1
+      sum = vec4(0.0) - sum
+    sum = sum * inside(index)
+    if small.more == 1
+      sum += result[index]
+  result[index] = sum
+
+# Puts numbers into all places of a table: `way` 0 takes a row for every row, 1 takes a number for each row, and 2 a single number.
+compute fn spread_list(index: int)
+  if index >= small.places
+    return
+  let x = vec4(0.0)
+  if small.way == 0
+    x = first[index % small.wide]
+  else if small.way == 1
+    let row = index // small.wide
+    let four = first[row // 4]
+    if index // small.wide < small.rows
+      x = vec4(pick(row % 4 == 0, four.x, pick(row % 4 == 1, four.y, pick(row % 4 == 2, four.z, four.w))))
+  else
+    x = vec4(first[0].x)
+  x = x * inside(index)
+  if small.more == 1
+    x = x + result[index]
+  result[index] = x
+
+bind singles: [number] at 1
+bind single_partner: [number] at 2
+bind single_result: [number] at 3
+
+# Adds up each row. All sums lie in one row, filled up with zeros to 16 rows of `way` numbers.
+compute fn sum_rows(index: int)
+  if index >= small.way * 16
+    return
+  let sum = 0.0
+  if index < small.rows
+    for i in 0..small.columns
+      sum += singles[index * small.wide * 4 + i]
+    if small.more == 1
+      sum += single_result[index]
+  single_result[index] = sum
+
+# Puts the numbers of a table into one with other sizes. `partner` is how wide the old table is, and `way` how wide with the zeros. With `cut` 1, rows
+# become columns, and otherwise the order stays.
+compute fn move_singles(index: int)
+  if index >= small.places * 4
+    return
+  let row = index // (small.wide * 4)
+  let column = index % (small.wide * 4)
+  let x = 0.0
+  if row < small.rows and column < small.columns
+    if small.cut == 1
+      x = singles[column * small.way + row]
+    else
+      let n = row * small.columns + column
+      x = singles[n // small.partner * small.way + n % small.partner]
+  if small.more == 1
+    x += single_result[index]
+  single_result[index] = x
+
+# `softmax` for each row.
+compute fn share_rows(index: int)
+  let wide = small.wide * 4
+  if index >= small.places // small.wide
+    return
+  let from = index * wide
+  let most = singles[from]
+  let sum = 0.0
+  for i in 1..small.columns
+    most = max(most, singles[from + i])
+  for i in 0..small.columns
+    sum += exp(singles[from + i] - most)
+  for i in 0..wide
+    let x = 0.0
+    if index < small.rows and i < small.columns
+      x = exp(singles[from + i] - most) / sum
+    single_result[from + i] = x
+
+# Its slopes: a larger number gets a larger share, and takes from all others. `singles` has the slopes of the shares, and `single_partner` the shares.
+compute fn share_rows_back(index: int)
+  let wide = small.wide * 4
+  if index >= small.places // small.wide
+    return
+  let from = index * wide
+  let all = 0.0
+  for i in 0..small.columns
+    all += singles[from + i] * single_partner[from + i]
+  for i in 0..wide
+    let x = single_partner[from + i] * (singles[from + i] - all)
+    if small.more == 1
+      x += single_result[from + i]
+    single_result[from + i] = x
+
+bind scores: [number] at 1
+bind answers: [number] at 2
+bind losses: [number] at 3
+bind score_slopes: [number] at 4
+
+# The loss of each row of scores, and the slopes of their mean. It works with the scores and not with the shares, as on the processor.
+compute fn choose_rows(index: int)
+  let rows = (small.rows + 15) // 16 * 16
+  if index >= rows
+    return
+  let wide = small.wide * 4
+  let from = index * wide
+  let answer = 0
+  let most = scores[from]
+  let sum = 0.0
+  if index < small.rows
+    answer = int(answers[index])
+    for i in 1..small.columns
+      most = max(most, scores[from + i])
+    for i in 0..small.columns
+      sum += exp(scores[from + i] - most)
+    losses[index] = log(sum) + most - scores[from + answer]
+  for i in 0..wide
+    let slope = 0.0
+    if index < small.rows and i < small.columns
+      slope = exp(scores[from + i] - most) / sum
+      if i == answer
+        slope -= 1.0
+      slope = slope / number(small.rows)
+    if small.more == 1
+      slope += score_slopes[from + i]
+    score_slopes[from + i] = slope
+
+bind weights: [vec4] at 1
+bind slopes: [vec4] at 2
+bind means: [vec4] at 3
+bind squares: [vec4] at 4
+bind pace: [vec4] at 5
+
+# Adam, as `go_adam` does it. `pace` has how far to go, and what makes up for the means beginning at 0.
+compute fn adam_lists(index: int)
+  if index >= small.places
+    return
+  let slope = slopes[index]
+  let mean = means[index] * 0.9 + slope * 0.1
+  let square = squares[index] * 0.999 + slope * slope * 0.001
+  means[index] = mean
+  squares[index] = square
+  weights[index] = weights[index] - mean * pace[0].x / (sqrt(square) * pace[0].y + vec4(0.00000001))
+
+bind rounds: [vec4] at 1
+bind this_round: [vec4] at 2
+
+# Each round of training has a `vec4` in `rounds`. This takes the next one, so that many rounds can start together without the processor.
+compute fn next_round(index: int) of 1
+  let n = int(this_round[1].x)
+  this_round[0] = rounds[n]
+  this_round[1] = vec4(number((n + 1) % small.places), 0.0, 0.0, 0.0)
+
+bind order: [int] at 1
+bind examples: [vec4] at 2
+bind round_now: [vec4] at 3
+bind picked: [vec4] at 4
+bind single_examples: [number] at 2
+
+# The first place in the order that this round takes. A `number` has 24 bits, so it comes in two parts.
+shader fn first_place() -> int
+  return int(round_now[0].z) * 65536 + int(round_now[0].w)
+
+# Fills an input with rows of the examples, in the order of this round.
+compute fn pick_rows(index: int)
+  if index >= small.rows * small.wide
+    return
+  picked[index] = examples[order[first_place() + index // small.wide] * small.wide + index % small.wide]
+
+# The same for examples of a single number each, which all lie in one row.
+compute fn pick_singles(index: int)
+  if index * 4 >= small.columns
+    return
+  let from = first_place() + index * 4
+  let x = vec4(0.0)
+  x.x = single_examples[order[from]]
+  if index * 4 + 1 < small.columns
+    x.y = single_examples[order[from + 1]]
+  if index * 4 + 2 < small.columns
+    x.z = single_examples[order[from + 2]]
+  if index * 4 + 3 < small.columns
+    x.w = single_examples[order[from + 3]]
+  picked[index] = x

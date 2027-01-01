@@ -1,0 +1,408 @@
+# Multiplies tables. Each place of the result is what the three usual loops give, with `multiply_add`, from the first product to the last one.
+#
+# Either table can also be `turned`: then its columns are used as rows, without turning it in memory first. Gradients need that.
+#
+# The work is cut into tiles with 6 rows and 16 columns, whose 96 sums stay in registers. For that, the columns of `b` are put next to each other in
+# strips of 16, and the rows of `a` in panels of 6. Both go 256 steps deep at a time, so that they stay near the processor.
+
+use each
+
+const panel = 6
+const strip = 16
+const deep = 256
+# How at_a_time rows of `a` are put in order at a time. A multiple of 6.
+const at_a_time = 96
+# With fewer rows than this, putting `b` in order costs more than it saves.
+const few_rows = 4
+# With fewer columns than this, looking for steps that can be left out takes longer than it saves.
+const wide_enough = 256
+# With fewer products than this, one core is done before others would have begun.
+const small_work = 400000
+
+# The memory that multiplying needs besides the result. Who multiplies tables of the same sizes again keeps it, so nothing new is asked for.
+# `strips` has the second table in order: all strips of its first 256 rows, then those of the next. Behind the last column there are zeros.
+#
+# With few rows, the second table is used as it is. Only a strip that isn't whole, or that is turned, is put in order in `some`. Then `strips` is empty, `six`
+# has the first table in order, 256 steps in each item, and a part has some of the columns and not of the rows.
+record Room strips:[[number]] parts:[Part] six:[Panels]
+
+# What one core works with: its part of the result, and some of the first table in order. `out` is empty when one core does everything.
+record Part out:[number] six:[Panels] some:[number] tile:[number]
+
+# Rows of the first table, six next to each other. Steps where all six are 0 change nothing, so they are left out: pictures often have empty parts, and
+# so has what `relu` gives. `counts` has how many steps are left in each panel. `places` says where each of them is in a strip, and `far` where it is in
+# the second table itself. When looking for them wouldn't pay off, `moved` is false, and only those at the end are left out.
+record Panels numbers:[number] counts:[int] moved:[bool] places:[int] far:[int]
+
+fn new_panels(rows: int, steps: int) -> Panels
+  let count = (rows + panel - 1) // panel
+  return Panels(numbers=filled(count * panel * steps, 0.0), counts=filled(count, 0), moved=filled(count, false), places=filled(count * steps, 0), far=filled(count * steps, 0))
+
+# `plain` is for two tables that aren't turned. A few rows then need no room.
+fn new_room(rows: int, depth: int, columns: int, plain: bool) -> Room
+  if plain and rows < few_rows
+    return Room()
+  let strips = (columns + strip - 1) // strip
+  if strips == 0
+    return Room()
+  let cores = core_count()
+  let small = rows * depth * columns < small_work
+  if rows > at_a_time or (not small and cores > 1 and strips < cores * 2)
+    return Room(strips=new_strips(depth, columns), parts=new_parts(rows, depth, columns))
+  let steps = min(deep, depth)
+  let out = Room()
+  for block in 0..(depth + deep - 1) // deep
+    push(out.six, new_panels(rows, min(deep, depth - block * deep)))
+  let group = strips
+  if not small and cores > 1
+    group = group_of(strips, cores)
+  for g in 0..(strips + group - 1) // group
+    let part = Part(some=filled(steps * strip, 0.0), tile=filled(96, 0.0))
+    if group < strips
+      part.out = filled(rows * min(group * strip, columns - g * group * strip), 0.0)
+    push(out.parts, part)
+  return out
+
+fn new_strips(depth: int, columns: int) -> [[number]]
+  let out: [[number]] = []
+  for block in 0..(depth + deep - 1) // deep
+    for s in 0..(columns + strip - 1) // strip
+      push(out, filled(min(deep, depth - block * deep) * strip, 0.0))
+  return out
+
+# The last part can have fewer rows, or none.
+fn new_parts(rows: int, depth: int, columns: int) -> [Part]
+  let steps = min(deep, depth)
+  let cores = core_count()
+  if rows * depth * columns < small_work or cores == 1 or rows <= panel
+    return [Part(six=[new_panels(min(rows, at_a_time), steps)], tile=filled(96, 0.0))]
+  let group = group_of((rows + panel - 1) // panel, cores) * panel
+  let out: [Part] = []
+  for g in 0..rows // group + 1
+    let count = min(group, rows - g * group)
+    push(out, Part(out=filled(count * columns, 0.0), six=[new_panels(min(count, at_a_time), steps)], tile=filled(96, 0.0)))
+  return out
+
+# Adds the products to what is in `out`, or begins with 0 when `fresh`, whatever is in there.
+fn multiply_tables(out: [number], a: [number], a_turned: bool, b: [number], b_turned: bool, rows: int, depth: int, columns: int, room: Room, fresh: bool)
+  let flat = rows < few_rows and not a_turned and not b_turned
+  let thin = depth < few_rows and not b_turned
+  if fresh and (flat or thin)
+    clear_all(out)
+  if flat
+    for r in 0..rows
+      for g in 0..depth // 4
+        add_four(out, r * columns, b, g * 4 * columns, a, r * depth + g * 4, columns)
+      for k in depth // 4 * 4..depth
+        add_times(out, r * columns, b, k * columns, a[r * depth + k], columns)
+    return
+  if thin
+    for r in 0..rows
+      for k in 0..depth
+        if a_turned
+          add_times(out, r * columns, b, k * columns, a[k * rows + r], columns)
+        else
+          add_times(out, r * columns, b, k * columns, a[r * depth + k], columns)
+    return
+  if length(room.six) > 0
+    by_columns(out, a, a_turned, b, b_turned, rows, depth, columns, room, fresh)
+    return
+  fill_strips(room.strips, b, b_turned, depth, columns)
+  multiply_strips(out, a, a_turned, room.strips, room.parts, rows, depth, columns, fresh)
+
+# For few rows: all of them are put in order, and each core takes some of the columns.
+fn by_columns(out: [number], a: [number], a_turned: bool, b: [number], b_turned: bool, rows: int, depth: int, columns: int, room: Room, fresh: bool)
+  let six = room.six
+  if rows * depth * columns < small_work
+    for n in 0..length(six)
+      fill_panels(six[n], a, a_turned, 0, rows, rows, depth, columns, n * deep, min(deep, depth - n * deep))
+  else
+    for n in 0..length(six) at once
+      fill_panels(six[n], a, a_turned, 0, rows, rows, depth, columns, n * deep, min(deep, depth - n * deep))
+  let parts = room.parts
+  let strips = (columns + strip - 1) // strip
+  if length(parts) == 1
+    if fresh
+      clear_all(out)
+    some_columns(out, columns, six, b, b_turned, rows, depth, columns, 0, strips, parts[0])
+    return
+  let group = length(parts[0].out) // rows // strip
+  for g in 0..length(parts) at once
+    let wide = length(parts[g].out) // rows
+    if fresh
+      clear_all(parts[g].out)
+    else
+      for r in 0..rows
+        copy_row(parts[g].out, r * wide, out, r * columns + g * group * strip, wide)
+    some_columns(parts[g].out, wide, six, b, b_turned, rows, depth, columns, g * group, min(group, strips - g * group), parts[g])
+  for g in 0..length(parts)
+    let wide = length(parts[g].out) // rows
+    for r in 0..rows
+      copy_row(out, r * columns + g * group * strip, parts[g].out, r * wide, wide)
+
+# `count` strips from strip `first` on. `out` begins with the first of them, and its rows are `wide` apart.
+fn some_columns(out: [number], wide: int, six: [Panels], b: [number], b_turned: bool, rows: int, depth: int, columns: int, first: int, count: int, p: Part)
+  for block in 0..length(six)
+    let from = block * deep
+    let steps = min(deep, depth - from)
+    for s in 0..count
+      let left = (first + s) * strip
+      let across = min(strip, columns - left)
+      let direct = not b_turned and across == strip
+      if not direct
+        fill_strip(p.some, 0, b, b_turned, depth, columns, from, left, steps)
+      for n in 0..(rows + panel - 1) // panel
+        let to = n * panel * wide + s * strip
+        let tall = min(panel, rows - n * panel)
+        if direct
+          tile_of(six[block], n, steps, b, from * columns + left, columns, true, out, to, wide, p.tile, tall, strip)
+        else
+          tile_of(six[block], n, steps, p.some, 0, strip, false, out, to, wide, p.tile, tall, across)
+
+# Four rows of `b` at once, so that the sums are only read and written once for them.
+fn add_four(out: [number], to: int, b: [number], from: int, a: [number], a_at: int, count: int)
+  let one = a[a_at]
+  let two = a[a_at + 1]
+  let three = a[a_at + 2]
+  let four = a[a_at + 3]
+  let from2 = from + count
+  let from3 = from2 + count
+  let from4 = from3 + count
+  for j in 0..count
+    out[to + j] = multiply_add(four, b[from4 + j], multiply_add(three, b[from3 + j], multiply_add(two, b[from2 + j], multiply_add(one, b[from + j], out[to + j]))))
+
+fn add_times(out: [number], to: int, b: [number], from: int, by: number, count: int)
+  for j in 0..count
+    out[to + j] = multiply_add(by, b[from + j], out[to + j])
+
+fn fill_strips(strips: [[number]], b: [number], turned: bool, depth: int, columns: int)
+  let wide = (columns + strip - 1) // strip
+  if depth * columns < 65536
+    for n in 0..length(strips)
+      fill_strip(strips[n], 0, b, turned, depth, columns, n // wide * deep, n % wide * strip, length(strips[n]) // strip)
+  else
+    for n in 0..length(strips) at once
+      fill_strip(strips[n], 0, b, turned, depth, columns, n // wide * deep, n % wide * strip, length(strips[n]) // strip)
+
+fn fill_strip(out: [number], to: int, b: [number], turned: bool, depth: int, columns: int, from: int, first: int, steps: int)
+  let count = min(strip, columns - first)
+  if turned
+    for j in 0..count
+      let at = (first + j) * depth + from
+      for k in 0..steps
+        out[to + k * strip + j] = b[at + k]
+  else if count == 16
+    for k in 0..steps
+      let at = (from + k) * columns + first
+      for c in 0..2
+        for j in 0..8
+          out[to + k * 16 + c * 8 + j] = b[at + c * 8 + j]
+  else
+    for k in 0..steps
+      for j in 0..count
+        out[to + k * strip + j] = b[(from + k) * columns + first + j]
+
+fn multiply_strips(out: [number], a: [number], turned: bool, b: [[number]], parts: [Part], rows: int, depth: int, columns: int, fresh: bool)
+  if length(parts) == 0 or columns == 0
+    return
+  if length(parts[0].out) == 0
+    some_rows(out, a, turned, b, 0, rows, rows, depth, columns, parts[0].six[0], parts[0].tile, fresh)
+    return
+  let size = length(parts[0].out)
+  let group = size // columns
+  let last = length(parts) - 1
+  let rest = length(parts[last].out)
+  # Goes on from what is in `out`, so that the result doesn't depend on the count of cores.
+  if not fresh
+    for g in 0..last
+      copy_row(parts[g].out, 0, out, g * size, size)
+    copy_row(parts[last].out, 0, out, last * size, rest)
+  for g in 0..length(parts) at once
+    some_rows(parts[g].out, a, turned, b, g * group, length(parts[g].out) // columns, rows, depth, columns, parts[g].six[0], parts[g].tile, fresh)
+    if g < last
+      for i in 0..size
+        out[g * size + i] = parts[g].out[i]
+  copy_row(out, last * size, parts[last].out, 0, rest)
+
+fn clear_some(x: [number], from: int, count: int)
+  for i in 0..count
+    x[from + i] = 0.0
+
+fn copy_row(out: [number], to: int, x: [number], from: int, count: int)
+  for i in 0..count
+    out[to + i] = x[from + i]
+
+# How many panels one core does before it takes more. With many of them, there are three parts for each core, so that a core that is late doesn't hold
+# up the others for long. With few, it is what keeps the busiest core done first, and the fewest parts that do so.
+fn group_of(panels: int, cores: int) -> int
+  if panels >= cores * 6
+    return (panels + cores * 3 - 1) // (cores * 3)
+  let best = 1
+  let least = panels
+  for group in 1..panels + 1
+    let parts = (panels + group - 1) // group
+    let time = (parts + cores - 1) // cores * group
+    if time <= least
+      least = time
+      best = group
+  return best
+
+# `count` of all `rows` of the result, which go to the front of `out`.
+fn some_rows(out: [number], a: [number], turned: bool, b: [[number]], first: int, count: int, rows: int, depth: int, columns: int, six: Panels, tile: [number], fresh: bool)
+  let strips = (columns + strip - 1) // strip
+  if fresh and depth == 0
+    clear_all(out)
+  let from = 0
+  while from < depth
+    let steps = min(deep, depth - from)
+    let done = 0
+    while done < count
+      let now = min(at_a_time, count - done)
+      if fresh and from == 0
+        clear_some(out, done * columns, now * columns)
+      fill_panels(six, a, turned, first + done, now, rows, depth, columns, from, steps)
+      for s in 0..strips
+        for p in 0..(now + panel - 1) // panel
+          let to = (done + p * panel) * columns + s * strip
+          tile_of(six, p, steps, b[from // deep * strips + s], 0, strip, false, out, to, columns, tile, min(panel, now - p * panel), min(strip, columns - s * strip))
+      done += now
+    from += steps
+
+# Adds the products of panel `n` and 16 columns to one tile of `out`. The columns begin at `b_at`, and the rows are `b_wide` apart: 16 in a strip, or as
+# far as in the table itself when `direct`. A tile that isn't whole goes through one of its own.
+fn tile_of(six: Panels, n: int, steps: int, b: [number], b_at: int, b_wide: int, direct: bool, out: [number], to: int, wide: int, tile: [number], tall: int, across: int)
+  if tall == panel and across == strip
+    sums_of(six, n, steps, b, b_at, b_wide, direct, out, to, wide)
+    return
+  for i in 0..96
+    tile[i] = 0.0
+  for r in 0..tall
+    for j in 0..across
+      tile[r * 16 + j] = out[to + r * wide + j]
+  sums_of(six, n, steps, b, b_at, b_wide, direct, tile, 0, 16)
+  for r in 0..tall
+    for j in 0..across
+      out[to + r * wide + j] = tile[r * 16 + j]
+
+fn sums_of(six: Panels, n: int, steps: int, b: [number], b_at: int, b_wide: int, direct: bool, out: [number], to: int, wide: int)
+  let count = six.counts[n]
+  if not six.moved[n]
+    kernel(six.numbers, n * steps * panel, b, b_at, b_wide, out, to, wide, count)
+  else if direct
+    kernel_of_some(six.numbers, n * steps * panel, six.far, n * steps, b, b_at, out, to, wide, count)
+  else
+    kernel_of_some(six.numbers, n * steps * panel, six.places, n * steps, b, b_at, out, to, wide, count)
+
+fn kernel(a: [number], a_at: int, b: [number], b_at: int, b_wide: int, out: [number], to: int, wide: int, depth: int)
+  for k in 0..depth
+    for r in 0..6
+      let by = a[a_at + k * 6 + r]
+      for c in 0..2
+        for j in 0..8
+          out[to + r * wide + c * 8 + j] = multiply_add(by, b[b_at + k * b_wide + c * 8 + j], out[to + r * wide + c * 8 + j])
+
+fn kernel_of_some(a: [number], a_at: int, places: [int], first: int, b: [number], b_at: int, out: [number], to: int, wide: int, count: int)
+  for k in 0..count
+    for r in 0..6
+      let by = a[a_at + k * 6 + r]
+      for c in 0..2
+        for j in 0..8
+          out[to + r * wide + c * 8 + j] = multiply_add(by, b[b_at + places[first + k] + c * 8 + j], out[to + r * wide + c * 8 + j])
+
+# Puts `count` rows of `a` from row `first` on in order, `steps` deep from step `from` on. With `turned`, the rows are the columns of `a`.
+fn fill_panels(six: Panels, a: [number], turned: bool, first: int, count: int, rows: int, depth: int, columns: int, from: int, steps: int)
+  let next_row = depth
+  let next_step = 1
+  let at = first * depth + from
+  if turned
+    next_row = 1
+    next_step = rows
+    at = from * rows + first
+  for n in 0..(count + panel - 1) // panel
+    let start = at + n * panel * next_row
+    let to = n * steps * panel
+    let tall = min(panel, count - n * panel)
+    if tall < panel
+      last_panel(six.numbers, to, a, start, next_row, next_step, steps, tall)
+    else if columns < wide_enough
+      all_steps(six.numbers, to, a, start, next_row, next_step, steps)
+    let count_now = steps
+    if columns >= wide_enough
+      if tall < panel
+        count_now = some_steps(six.numbers, six.places, six.far, n * steps, six.numbers, to, 1, panel, steps, columns)
+      else
+        count_now = some_steps(six.numbers, six.places, six.far, n * steps, a, start, next_row, next_step, steps, columns)
+    six.moved[n] = count_now < steps
+    # Going through places takes longer for each step, so it has to save some.
+    if six.moved[n] and count_now * 4 > steps * 3 and tall == panel
+      all_steps(six.numbers, to, a, start, next_row, next_step, steps)
+      six.moved[n] = false
+      count_now = steps
+    if not six.moved[n]
+      while count_now > 0 and is_empty(six.numbers, to + (count_now - 1) * panel)
+        count_now -= 1
+    six.counts[n] = count_now
+
+fn is_empty(x: [number], at: int) -> bool
+  for i in 0..panel
+    if x[at + i] != 0.0
+      return false
+  return true
+
+# Writes each step behind the last one that counts, and only goes on from there when it counts too. So there is nothing to guess for the processor.
+fn some_steps(out: [number], places: [int], far: [int], first: int, a: [number], at: int, next_row: int, next_step: int, steps: int, columns: int) -> int
+  let count = 0
+  for k in 0..steps
+    let from = at + k * next_step
+    let x0 = a[from]
+    let x1 = a[from + next_row]
+    let x2 = a[from + next_row * 2]
+    let x3 = a[from + next_row * 3]
+    let x4 = a[from + next_row * 4]
+    let x5 = a[from + next_row * 5]
+    let to = (first + count) * panel
+    out[to] = x0
+    out[to + 1] = x1
+    out[to + 2] = x2
+    out[to + 3] = x3
+    out[to + 4] = x4
+    out[to + 5] = x5
+    places[first + count] = k * strip
+    far[first + count] = k * columns
+    count += min(number64_bits(number64(abs(x0) + abs(x1) + abs(x2) + abs(x3) + abs(x4) + abs(x5))), 1)
+  return count
+
+fn all_steps(out: [number], to: int, a: [number], at: int, next_row: int, next_step: int, steps: int)
+  for k in 0..steps
+    let t = to + k * panel
+    let from = at + k * next_step
+    out[t] = a[from]
+    out[t + 1] = a[from + next_row]
+    out[t + 2] = a[from + next_row * 2]
+    out[t + 3] = a[from + next_row * 3]
+    out[t + 4] = a[from + next_row * 4]
+    out[t + 5] = a[from + next_row * 5]
+
+# The last panel can have fewer rows. The others are 0 in it.
+fn last_panel(out: [number], to: int, a: [number], at: int, next_row: int, next_step: int, steps: int, count: int)
+  for k in 0..steps
+    for r in 0..count
+      out[to + k * panel + r] = a[at + k * next_step + r * next_row]
+    for r in count..panel
+      out[to + k * panel + r] = 0.0
+
+# In squares of 8 by 8, which Noira turns in registers. The line has to be alone in its two loops for that.
+fn turn_into(out: [number], x: [number], rows: int, columns: int)
+  let down = rows // 8
+  let across = columns // 8
+  for j in 0..down
+    for i in 0..across
+      for k in 0..8
+        for r in 0..8
+          out[(i * 8 + k) * rows + j * 8 + r] = x[(j * 8 + r) * columns + i * 8 + k]
+  for r in 0..rows
+    let from = across * 8
+    if r >= down * 8
+      from = 0
+    for c in from..columns
+      out[c * rows + r] = x[r * columns + c]

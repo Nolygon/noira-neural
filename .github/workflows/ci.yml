@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  # Noira 0.3.226, which has no release yet, so the last release builds it first.
-  NOIRA_COMMIT: 9fd04be7c6265851396511e77d9bf208eb04e3b1012b981a30ac01bb9cad786c
+  # Noira 0.3.227, which has no release yet, so the last release builds it first.
+  NOIRA_COMMIT: ebc2eed7df4d9f385784486c94f5b95df86fddde40f558d3e38c0209519fcdad
 
 defaults:
   run:
@@ -46,7 +46,7 @@ jobs:
           token: ${{ secrets.NOLYGON_READ }}
           persist-credentials: false
           path: build/source
-      - name: Build Noira 0.3.226
+      - name: Build Noira 0.3.227
         env:
           GH_TOKEN: ${{ secrets.NOLYGON_READ }}
         run: |
@@ -59,6 +59,13 @@ jobs:
           ../old.exe build compiler/first.na --out ../first.exe
           ../first.exe build compiler/main.na --out ../noira.exe
       - run: build/noira.exe test tests.na
+      - run: build/noira.exe check tests_card.na
+      # Vulkan in software, because these computers have no graphics card.
+      - name: Test the graphics card part
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy libvulkan1 mesa-vulkan-drivers
+          build/noira.exe test tests_card.na
       - run: build/noira.exe test libraries/neural/formats.na
       - run: build/noira.exe test libraries/neural/curves.na
       - run: build/noira.exe build main.na --out build/noira-neural.exe

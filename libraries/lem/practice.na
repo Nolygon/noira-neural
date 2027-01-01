@@ -1,0 +1,422 @@
+# Trains a plan on the graphics card. `lem.na` has the record `CardTraining` and the functions for programs.
+#
+# Each step of the plan that the loss needs gets a list for its numbers, and one for its slopes if it depends on a weight. Then one round of training is a
+# row of jobs: fetch the examples, go forwards, go backwards and change the weights. The card can run many rounds without the processor.
+use lem
+use card
+use kernels
+use small
+
+const most_rounds = 256
+
+fn no_step(n: int, s: Step) -> text
+  return f"step {n}, {text(s.act)} with {words(s.sizes)}, can't run on the card yet."
+
+fn wide_of(sizes: [int]) -> int
+  if length(sizes) == 0
+    return 1
+  return max(sizes[length(sizes) - 1], 1)
+
+fn tall_of(sizes: [int]) -> int
+  return count_of(sizes) // wide_of(sizes)
+
+fn places_of(sizes: [int]) -> int
+  return up_to(tall_of(sizes), 16) * up_to(wide_of(sizes), 16) // 4
+
+fn room_on_card(c: Card, t: CardTraining, sizes: [int]) -> int or mistake
+  let list = try memory_of(c, places_of(sizes) * 16, false)
+  push(t.lists, list)
+  return list
+
+# Puts numbers with these sizes into a list, each row filled up with zeros.
+fn numbers_to_card(c: Card, list: int, x: [number], sizes: [int]) or mistake
+  let wide = wide_of(sizes)
+  let all = filled(places_of(sizes) * 4, 0.0)
+  for r in 0..length(x) // wide
+    copy_row(all, r * up_to(wide, 16), x, r * wide, wide)
+  try numbers_in(c, list, all)
+
+fn start_kernels(c: Card) or mistake
+  if c.small_kernels >= 0
+    return
+  let first = try make_kernel(c, spirv(join_lists), "join_lists", [true, false, false, false])
+  try make_kernel(c, spirv(hand_back), "hand_back", [true, false, false, false])
+  try make_kernel(c, spirv(sum_columns), "sum_columns", [true, false, false, false])
+  try make_kernel(c, spirv(choose_rows), "choose_rows", [true, false, false, false, false])
+  try make_kernel(c, spirv(adam_lists), "adam_lists", [true, false, false, false, false, false])
+  try make_kernel(c, spirv(next_round), "next_round", [true, false, false])
+  try make_kernel(c, spirv(pick_rows), "pick_rows", [true, false, false, false, false])
+  try make_kernel(c, spirv(pick_singles), "pick_singles", [true, false, false, false, false])
+  try make_kernel(c, spirv(spread_list), "spread_list", [true, false, false, false])
+  try make_kernel(c, spirv(sum_rows), "sum_rows", [true, false, false, false])
+  try make_kernel(c, spirv(move_singles), "move_singles", [true, false, false, false])
+  try make_kernel(c, spirv(share_rows), "share_rows", [true, false, false, false])
+  try make_kernel(c, spirv(share_rows_back), "share_rows_back", [true, false, false, false])
+  c.small_kernels = first
+
+enum Small join back columns choose adam next pick_rows pick_singles spread rows move shares shares_back
+
+# A job of one of these kernels, for a list with these sizes.
+fn small_job(c: Card, t: CardTraining, kind: Small, lists: [int], sizes: [int], count: int, partner: int, way: int, cut: bool, more: bool) -> int or mistake
+  let plan = try memory_of(c, 32, true)
+  push(t.lists, plan)
+  let b = bytes(32)
+  put_int32(b, 0, places_of(sizes))
+  put_int32(b, 4, up_to(wide_of(sizes), 16) // 4)
+  put_int32(b, 8, tall_of(sizes))
+  put_int32(b, 12, wide_of(sizes))
+  put_int32(b, 16, partner)
+  put_int32(b, 20, way)
+  if cut
+    put_int32(b, 24, 1)
+  if more
+    put_int32(b, 28, 1)
+  if kind == Small.next
+    put_int32(b, 0, most_rounds)
+  fill_shared(c, plan, b)
+  let all = [plan]
+  push_all(all, lists)
+  let job = try make_job(c, c.small_kernels + int(kind), all, count)
+  push(t.all_jobs, job)
+  return job
+
+fn dot_to_card(c: Card, t: CardTraining, out: int, a: int, b: int, rows: int, inner: int, wide: int, turned: int, more: bool) -> int or mistake
+  let plan = try memory_of(c, 32, true)
+  push(t.lists, plan)
+  let job = try table_job(c, plan, out, a, b, rows, inner, wide, turned, more)
+  push(t.all_jobs, job)
+  return job
+
+# How a list goes with a result: 1 for the same sizes, 2 for a single row, 3 for a single number, and 0 when the card can't do it.
+fn partner_of(out: [int], x: [int]) -> int
+  if tall_of(out) == tall_of(x) and wide_of(out) == wide_of(x)
+    return 1
+  if count_of(x) == 1
+    return 3
+  if tall_of(x) == 1 and wide_of(out) == wide_of(x)
+    return 2
+  return 0
+
+fn way_of(act: Act) -> int
+  match act
+    Act.minus
+      return 1
+    Act.times
+      return 2
+    Act.over
+      return 3
+    else
+      return 0
+
+fn is_pair(act: Act) -> bool
+  return act == Act.plus or act == Act.minus or act == Act.times or act == Act.over
+
+# Whether the card has kernels for a step.
+fn card_knows(p: Plan, n: int, loss: int) -> bool
+  let s = p.steps[n]
+  if is_pair(s.act)
+    let x = partner_of(s.sizes, p.steps[s.a].sizes)
+    let y = partner_of(s.sizes, p.steps[s.b].sizes)
+    return x > 0 and y > 0 and (x == 1 or y == 1)
+  if s.act == Act.sum_over
+    return length(p.steps[s.a].sizes) == 2
+  if s.act == Act.choice
+    return n == loss
+  return true
+
+fn build_training(c: Card, p: Plan, loss: int) -> CardTraining or mistake
+  let last = step_at(p, loss)
+  if length(last.numbers) != 1
+    stop(f"slopes need a loss with one number, and not {words(last.sizes)}")
+  if not last.learns
+    fail "the loss doesn't depend on any weight."
+  try start_kernels(c)
+  let t = CardTraining(loss=loss, chooses=last.act == Act.choice, losses=-1)
+  if t.chooses
+    t.rows = p.steps[last.a].sizes[0]
+  let many = length(p.steps)
+  # How many steps use each one, of those that lead to the loss.
+  let uses = filled(many, 0)
+  uses[loss] = 1
+  let n = loss
+  while n >= 0
+    let s = p.steps[n]
+    if uses[n] > 0
+      if s.a >= 0
+        uses[s.a] += 1
+      if s.b >= 0
+        uses[s.b] += 1
+      if not card_knows(p, n, loss)
+        fail no_step(n, s)
+    n -= 1
+  # A pair that only `relu` uses becomes one job with it.
+  let joined = filled(many, false)
+  for s in p.steps
+    if s.act == Act.relu and is_pair(p.steps[s.a].act) and uses[s.a] == 1
+      joined[s.a] = true
+  t.numbers = filled(many, -1)
+  t.slopes = filled(many, -1)
+  t.now = try memory_of(c, 32, false)
+  try numbers_in(c, t.now, filled(8, 0.0))
+  t.turns = try memory_of(c, most_rounds * 16, true)
+  push(t.lists, t.now, t.turns)
+  if t.chooses
+    t.losses = try memory_of(c, t.rows * 4, false)
+    push(t.lists, t.losses)
+  for i, s in p.steps
+    if uses[i] > 0 and s.act != Act.choice and not joined[i]
+      t.numbers[i] = try room_on_card(c, t, s.sizes)
+      if s.act == Act.given
+        try numbers_to_card(c, t.numbers[i], s.numbers, s.sizes)
+  push(t.start, try small_job(c, t, Small.next, [t.turns, t.now], [1], 1, 0, 0, false, false))
+  # Forwards.
+  for i, s in p.steps
+    if uses[i] > 0 and not joined[i] and s.act != Act.given and s.act != Act.choice
+      try forward_to_card(c, t, p, i, joined)
+  # Backwards. A list of slopes that has something in it already is added to.
+  let filled_up = filled(many, false)
+  n = loss
+  if t.chooses
+    t.slopes[last.a] = try room_on_card(c, t, p.steps[last.a].sizes)
+    filled_up[last.a] = true
+    push(t.jobs, try small_job(c, t, Small.choose, [t.numbers[last.a], t.numbers[last.b], t.losses, t.slopes[last.a]], p.steps[last.a].sizes, up_to(t.rows, 16), 0, 0, false, false))
+    n -= 1
+  else
+    t.slopes[loss] = try room_on_card(c, t, last.sizes)
+    filled_up[loss] = true
+    try numbers_to_card(c, t.slopes[loss], [1.0], last.sizes)
+  while n >= 0
+    if uses[n] > 0 and p.steps[n].learns and p.steps[n].act != Act.given
+      try back_to_card(c, t, p, n, uses, filled_up)
+    n -= 1
+  for i, s in p.steps
+    if s.weight and t.slopes[i] >= 0
+      let mean = try room_on_card(c, t, s.sizes)
+      let square = try room_on_card(c, t, s.sizes)
+      try numbers_to_card(c, mean, filled(length(s.numbers), 0.0), s.sizes)
+      try numbers_to_card(c, square, filled(length(s.numbers), 0.0), s.sizes)
+      push(t.jobs, try small_job(c, t, Small.adam, [t.numbers[i], t.slopes[i], mean, square, t.now], s.sizes, places_of(s.sizes), 0, 0, false, false))
+      push(t.weights, i)
+  return t
+
+# The job that works out step `n`. A pair in front of `relu` may be `joined` to it.
+fn forward_to_card(c: Card, t: CardTraining, p: Plan, n: int, joined: [bool]) or mistake
+  let s = p.steps[n]
+  let a = p.steps[s.a]
+  let to = t.numbers[n]
+  let many = places_of(s.sizes)
+  if s.act == Act.dot
+    push(t.jobs, try dot_to_card(c, t, to, t.numbers[s.a], t.numbers[s.b], a.sizes[0], a.sizes[1], s.sizes[1], 0, false))
+  else if is_pair(s.act) or s.act == Act.relu and joined[s.a]
+    let pair = n
+    if s.act == Act.relu
+      pair = s.a
+    let x = p.steps[pair].a
+    let y = p.steps[pair].b
+    let swapped = partner_of(s.sizes, p.steps[x].sizes) != 1
+    if swapped
+      x = p.steps[pair].b
+      y = p.steps[pair].a
+    push(t.jobs, try small_job(c, t, Small.join, [t.numbers[x], t.numbers[y], to], s.sizes, many, partner_of(s.sizes, p.steps[y].sizes), way_of(p.steps[pair].act), s.act == Act.relu, swapped))
+  else
+    let from = t.numbers[s.a]
+    match s.act
+      Act.relu
+        push(t.jobs, try small_job(c, t, Small.join, [from, from, to], s.sizes, many, 0, 0, true, false))
+      Act.softmax
+        push(t.jobs, try small_job(c, t, Small.shares, [from, from, to], s.sizes, up_to(tall_of(s.sizes), 16), 0, 0, false, false))
+      Act.sum
+        try add_all_up(c, t, to, from, a.sizes, false)
+      Act.sum_over
+        try add_up(c, t, to, from, a.sizes, s.which, false)
+      Act.turn
+        push(t.jobs, try small_job(c, t, Small.move, [from, from, to], s.sizes, many * 4, a.sizes[1], up_to(a.sizes[1], 16), true, false))
+      else
+        push(t.jobs, try small_job(c, t, Small.move, [from, from, to], s.sizes, many * 4, wide_of(a.sizes), up_to(wide_of(a.sizes), 16), false, false))
+
+# Adds up each column of a table into a row, or each row into a number.
+fn add_up(c: Card, t: CardTraining, to: int, from: int, sizes: [int], which: int, more: bool) or mistake
+  if which == 0
+    push(t.jobs, try small_job(c, t, Small.columns, [from, from, to], sizes, up_to(wide_of(sizes), 16) * 4, 0, 0, false, more))
+  else
+    let wide = up_to(tall_of(sizes), 16)
+    push(t.jobs, try small_job(c, t, Small.rows, [from, from, to], sizes, wide * 16, 0, wide, false, more))
+
+# Adds up everything: first each column, and then the row that this gives.
+fn add_all_up(c: Card, t: CardTraining, to: int, from: int, sizes: [int], more: bool) or mistake
+  let row = [wide_of(sizes)]
+  let between = try room_on_card(c, t, row)
+  try add_up(c, t, between, from, sizes, 0, false)
+  try add_up(c, t, to, between, row, 1, more)
+
+# The jobs that hand the slopes of step `n` back to what it was made of.
+fn back_to_card(c: Card, t: CardTraining, p: Plan, n: int, uses: [int], filled_up: [bool]) or mistake
+  let s = p.steps[n]
+  let a = p.steps[s.a]
+  let from = t.slopes[n]
+  if is_pair(s.act)
+    # A single row or number first, because the other one can take over the list of slopes as it is.
+    if partner_of(s.sizes, a.sizes) == 1
+      try pair_to_card(c, t, p, n, false, uses, filled_up)
+      try pair_to_card(c, t, p, n, true, uses, filled_up)
+    else
+      try pair_to_card(c, t, p, n, true, uses, filled_up)
+      try pair_to_card(c, t, p, n, false, uses, filled_up)
+    return
+  if s.act == Act.dot
+    let b = p.steps[s.b]
+    if b.learns
+      let more = try room_for_slopes(c, t, s.b, b.sizes, filled_up)
+      push(t.jobs, try dot_to_card(c, t, t.slopes[s.b], t.numbers[s.a], from, b.sizes[0], a.sizes[0], b.sizes[1], 1, more))
+    if a.learns
+      let more = try room_for_slopes(c, t, s.a, a.sizes, filled_up)
+      push(t.jobs, try dot_to_card(c, t, t.slopes[s.a], from, t.numbers[s.b], a.sizes[0], b.sizes[1], a.sizes[1], 2, more))
+    return
+  let more = try room_for_slopes(c, t, s.a, a.sizes, filled_up)
+  let to = t.slopes[s.a]
+  let many = places_of(a.sizes)
+  match s.act
+    Act.relu
+      push(t.jobs, try small_job(c, t, Small.back, [from, t.numbers[n], to], a.sizes, many, 1, 3, false, more))
+    Act.softmax
+      push(t.jobs, try small_job(c, t, Small.shares_back, [from, t.numbers[n], to], a.sizes, up_to(tall_of(a.sizes), 16), 0, 0, false, more))
+    Act.sum
+      push(t.jobs, try small_job(c, t, Small.spread, [from, from, to], a.sizes, many, 0, 2, false, more))
+    Act.sum_over
+      push(t.jobs, try small_job(c, t, Small.spread, [from, from, to], a.sizes, many, 0, s.which, false, more))
+    else
+      push(t.jobs, try small_job(c, t, Small.move, [from, from, to], a.sizes, many * 4, wide_of(s.sizes), up_to(wide_of(s.sizes), 16), s.act == Act.turn, more))
+
+# The slopes of one of a pair: the first one, or the `second`.
+fn pair_to_card(c: Card, t: CardTraining, p: Plan, n: int, first: bool, uses: [int], filled_up: [bool]) or mistake
+  let s = p.steps[n]
+  let x = s.b
+  let other = s.a
+  if first
+    x = s.a
+    other = s.b
+  let sizes = copy(p.steps[x].sizes)
+  if not p.steps[x].learns
+    return
+  let from = t.slopes[n]
+  let with = t.numbers[other]
+  let partner = partner_of(s.sizes, p.steps[other].sizes)
+  let many = places_of(s.sizes)
+  let way = 0
+  match s.act
+    Act.minus
+      if not first
+        way = 1
+    Act.times
+      way = 2
+    Act.over
+      # d(a / b) is 1 / b for `a`, and -(a / b) / b for `b`.
+      way = 4
+      if not first
+        way = 5
+        let between = try room_on_card(c, t, s.sizes)
+        push(t.jobs, try small_job(c, t, Small.back, [from, t.numbers[n], between], s.sizes, many, 1, 2, false, false))
+        from = between
+        with = t.numbers[x]
+        partner = partner_of(s.sizes, sizes)
+    else
+      way = 0
+  let fit = partner_of(s.sizes, sizes)
+  if fit == 1
+    if way == 0 and uses[x] == 1 and not p.steps[x].weight
+      t.slopes[x] = from
+      filled_up[x] = true
+      return
+    let more = try room_for_slopes(c, t, x, sizes, filled_up)
+    push(t.jobs, try small_job(c, t, Small.back, [from, with, t.slopes[x]], s.sizes, many, partner, way, false, more))
+    return
+  let more = try room_for_slopes(c, t, x, sizes, filled_up)
+  if fit == 2 and way < 3
+    push(t.jobs, try small_job(c, t, Small.columns, [from, with, t.slopes[x]], s.sizes, up_to(wide_of(s.sizes), 16) * 4, 1, way, false, more))
+    return
+  if way > 0
+    let between = try room_on_card(c, t, s.sizes)
+    push(t.jobs, try small_job(c, t, Small.back, [from, with, between], s.sizes, many, partner, way, false, false))
+    from = between
+  if fit == 2
+    try add_up(c, t, t.slopes[x], from, s.sizes, 0, more)
+  else
+    try add_all_up(c, t, t.slopes[x], from, s.sizes, more)
+
+# Makes sure that a step has a list for its slopes, and says whether there is something in it already.
+fn room_for_slopes(c: Card, t: CardTraining, n: int, sizes: [int], filled_up: [bool]) -> bool or mistake
+  if t.slopes[n] < 0
+    t.slopes[n] = try room_on_card(c, t, sizes)
+  let more = filled_up[n]
+  filled_up[n] = true
+  return more
+
+fn add_examples(c: Card, t: CardTraining, p: Plan, n: int, x: Tensor) or mistake
+  let s = step_at(p, n)
+  if s.act != Act.given or s.weight or n >= length(t.numbers) or t.numbers[n] < 0
+    stop(f"step {n} isn't an input that the loss needs")
+  if length(s.sizes) == 0 or length(s.sizes) > 2 or length(s.sizes) != length(x.sizes) or t.rows > 0 and s.sizes[0] != t.rows
+    stop(f"rows of {words(x.sizes)} don't fit {words(s.sizes)}, or not {t.rows} of them at once")
+  t.rows = s.sizes[0]
+  let list = try room_on_card(c, t, x.sizes)
+  try numbers_to_card(c, list, x.numbers, x.sizes)
+  if t.examples == 0 or x.sizes[0] < t.examples
+    t.examples = x.sizes[0]
+  if t.order < 0
+    t.order = try memory_of(c, most_rounds * t.rows * 4, false)
+    push(t.lists, t.order)
+  if length(s.sizes) == 2
+    if s.sizes[1] != x.sizes[1]
+      stop(f"rows of {words(x.sizes)} don't fit {words(s.sizes)}")
+    push(t.start, try small_job(c, t, Small.pick_rows, [t.order, list, t.now, t.numbers[n]], s.sizes, places_of(s.sizes), 0, 0, false, false))
+  else
+    push(t.start, try small_job(c, t, Small.pick_singles, [t.order, list, t.now, t.numbers[n]], s.sizes, t.rows, 0, 0, false, false))
+
+fn train_rounds(c: Card, t: CardTraining, order: [int], from: int, rounds: int, rate: number) -> number or mistake
+  if t.order < 0
+    stop("the card needs examples before it can train")
+  if from < 0 or rounds < 1 or from + rounds * t.rows > length(order)
+    stop(f"{rounds} rounds of {t.rows} from {from} on are more than the {length(order)} in the order")
+  for i in from..from + rounds * t.rows
+    if order[i] < 0 or order[i] >= t.examples
+      stop(f"there is no example {order[i]}, because there are {t.examples}")
+  let done = 0
+  while done < rounds
+    let count = min(rounds - done, t.at_once)
+    let places = bytes(count * t.rows * 4)
+    for i in 0..count * t.rows
+      put_int32(places, i * 4, order[from + done * t.rows + i])
+    try bytes_in(c, t.order, places)
+    let block = bytes(most_rounds * 16)
+    for i in 0..count
+      t.rounds += 1
+      let at = (t.rounds - 1) % most_rounds * 16
+      let first = 1.0 - number(power_of(0.9, t.rounds))
+      let second = 1.0 - number(power_of(0.999, t.rounds))
+      put_number(block, at, rate / first)
+      put_number(block, at + 4, 1.0 / sqrt(second))
+      put_number(block, at + 8, number(i * t.rows // 65536))
+      put_number(block, at + 12, number(i * t.rows % 65536))
+    fill_shared(c, t.turns, block)
+    let all: [int] = []
+    for i in 0..count
+      push_all(all, t.start)
+      push_all(all, t.jobs)
+    let begin = clock()
+    try run_jobs(c, all)
+    done += count
+    # More rounds at once cost less, but Windows stops a card that is busy for two seconds.
+    if clock() - begin < 100000
+      t.at_once = min(t.at_once * 2, most_rounds)
+    else if clock() - begin > 400000
+      t.at_once = max(t.at_once // 2, 1)
+  let all = filled(t.rows, 0.0)
+  if not t.chooses
+    all = [0.0]
+    try numbers_out(c, t.numbers[t.loss], all)
+    return all[0]
+  try numbers_out(c, t.losses, all)
+  let sum = 0.0
+  for x in all
+    sum += x
+  return sum / number(t.rows)

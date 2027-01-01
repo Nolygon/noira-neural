@@ -1,12 +1,12 @@
 # noira-neural
 
-Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 350 KB and needs nothing else.
+Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 550 KB and needs nothing else.
 
 **Status:** the first version. It works and is checked against llama.cpp. With `Q8_0` and `Q4_0` it is faster than llama.cpp built for AVX2. With `Q4_K_M` it reads questions a little faster and writes about a tenth more slowly. With 16 bits it reads questions much more slowly. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.226 or later. It has no release yet, so [build it yourself](https://github.com/Nolygon/Noira#readme) from `main`:
+Build the program with Noira 0.3.227 or later. It has no release yet, so [build it yourself](https://github.com/Nolygon/Noira#readme) from `main`:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -23,7 +23,7 @@ Without a question, it asks for one after the other and remembers the conversati
 
 ## Use it in a program
 
-Put `libraries/neural` next to your program:
+Put `libraries/neural` and `libraries/lem` next to your program, in its folder `libraries`:
 
 ```
 use neural
@@ -48,11 +48,11 @@ fn main()
 | Models | The kinds `llama`, `qwen2` and `granitehybrid`, which mixes Mamba 2 with attention. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M and [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) |
 | Weights | 32 and 16 bits, 8 bits as `Q8_0`, 4 bits as `Q4_0`, and files with `Q4_K_M` in their name, which mix `Q4_K`, `Q6_K` and sometimes `Q5_0` |
 | Tokens | The ways of Qwen 2, SmolLM and Granite 4. Models that cut text in another way, such as Llama 3, are refused for now |
-| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere |
+| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere. With `--card`, a graphics card through Vulkan, except for models that keep a state. Weights in Q4_K and Q6_K stay as small there as in the file, and others take 32 bits each |
 
 A file that it can't use gets a message that says why.
 
-Next come faster 16-bit models, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
+Next come faster 16-bit models, more formats that stay small on graphics cards, more kinds of models, and weights with 3 bits and fewer.
 
 ## Is it right?
 

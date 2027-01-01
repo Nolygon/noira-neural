@@ -1,0 +1,294 @@
+# Kernels that multiply tables on a graphics card.
+#
+# On the card, a table is filled up with zeros to a multiple of 16 rows and 16 columns, so the steps always come out even.
+#
+# Reading is what takes the most time. So a group works on a large block of the result together. It fetches 16 steps of both tables once, into memory
+# that its rounds share, and then each round adds up a small block of its own.
+
+# With `turned` 1 the first table has its rows and columns the other way around, and with 2 the second one. With `more` 1, the result is added to what
+# is in `product` already.
+record DotPlan rows=0 inner=0 wide=0 turned=0 more=0
+
+bind plan: DotPlan at 0
+bind left: [vec4] at 1
+bind right: [vec4] at 2
+bind product: [vec4] at 3
+
+shared multiply_blocks_lefts: [vec4] of 1024
+shared multiply_blocks_rights: [vec4] of 1024
+
+# Fetches 16 steps of the first table for a group: step after step, with four rows in each `vec4`.
+shader fn multiply_blocks_left(top: int, me: int, at: int, to: int)
+  if plan.turned == 1
+    for turn in 0..2
+      let i = me + turn * 256
+      let row = top // 4 + i % 32
+      let x = vec4(0.0)
+      if row < plan.rows // 4
+        x = left[(at + i // 32) * (plan.rows // 4) + row]
+      multiply_blocks_lefts[to * 512 + i] = x
+  else
+    if me < 128
+      let j = me
+      let row = top + j // 4 * 4
+      let wide = plan.inner // 4
+      let u = vec4(0.0)
+      let y = vec4(0.0)
+      let z = vec4(0.0)
+      let w = vec4(0.0)
+      if row < plan.rows
+        let from = row * wide + at // 4 + j % 4
+        u = left[from]
+        y = left[from + wide]
+        z = left[from + 2 * wide]
+        w = left[from + 3 * wide]
+      let place = to * 512 + j % 4 * 128 + j // 4
+      multiply_blocks_lefts[place] = vec4(u.x, y.x, z.x, w.x)
+      multiply_blocks_lefts[place + 32] = vec4(u.y, y.y, z.y, w.y)
+      multiply_blocks_lefts[place + 64] = vec4(u.z, y.z, z.z, w.z)
+      multiply_blocks_lefts[place + 96] = vec4(u.w, y.w, z.w, w.w)
+
+# The same for the second table, with four columns in each `vec4`.
+shader fn multiply_blocks_right(across: int, me: int, at: int, to: int)
+  if plan.turned == 2
+    if me < 128
+      let j = me
+      let column = across * 4 + j // 4 * 4
+      let wide = plan.inner // 4
+      let u = vec4(0.0)
+      let y = vec4(0.0)
+      let z = vec4(0.0)
+      let w = vec4(0.0)
+      if column < plan.wide
+        let from = column * wide + at // 4 + j % 4
+        u = right[from]
+        y = right[from + wide]
+        z = right[from + 2 * wide]
+        w = right[from + 3 * wide]
+      let place = to * 512 + j % 4 * 128 + j // 4
+      multiply_blocks_rights[place] = vec4(u.x, y.x, z.x, w.x)
+      multiply_blocks_rights[place + 32] = vec4(u.y, y.y, z.y, w.y)
+      multiply_blocks_rights[place + 64] = vec4(u.z, y.z, z.z, w.z)
+      multiply_blocks_rights[place + 96] = vec4(u.w, y.w, z.w, w.w)
+  else
+    for turn in 0..2
+      let i = me + turn * 256
+      let column = across + i % 32
+      let x = vec4(0.0)
+      if column < plan.wide // 4
+        x = right[(at + i // 32) * (plan.wide // 4) + column]
+      multiply_blocks_rights[to * 512 + i] = x
+
+# Each round works out 8 rows by 8 columns, and a group 128 by 128. While they work on 16 steps, the next 16 are fetched already.
+compute fn multiply_blocks(index: int) of 256
+  let group = index // 256
+  let me = index % 256
+  let groups = (plan.wide + 127) // 128
+  let top = group // groups * 128
+  let across = group % groups * 32
+  let row = me // 16 * 2
+  let column = me % 16 * 2
+  let s0_0 = vec4(0.0)
+  let s0_1 = vec4(0.0)
+  let s1_0 = vec4(0.0)
+  let s1_1 = vec4(0.0)
+  let s2_0 = vec4(0.0)
+  let s2_1 = vec4(0.0)
+  let s3_0 = vec4(0.0)
+  let s3_1 = vec4(0.0)
+  let s4_0 = vec4(0.0)
+  let s4_1 = vec4(0.0)
+  let s5_0 = vec4(0.0)
+  let s5_1 = vec4(0.0)
+  let s6_0 = vec4(0.0)
+  let s6_1 = vec4(0.0)
+  let s7_0 = vec4(0.0)
+  let s7_1 = vec4(0.0)
+  let at = 0
+  multiply_blocks_left(top, me, 0, 0)
+  multiply_blocks_right(across, me, 0, 0)
+  wait_for_group()
+  let half = 0
+  while at < plan.inner
+    at += 16
+    if at < plan.inner
+      multiply_blocks_left(top, me, at, 1 - half)
+      multiply_blocks_right(across, me, at, 1 - half)
+    for k in 0..16
+      let i = (half * 16 + k) * 32 + row
+      let j = (half * 16 + k) * 32 + column
+      let a0 = multiply_blocks_lefts[i]
+      let a1 = multiply_blocks_lefts[i + 1]
+      let b0 = multiply_blocks_rights[j]
+      let b1 = multiply_blocks_rights[j + 1]
+      s0_0 += b0 * a0.x
+      s0_1 += b1 * a0.x
+      s1_0 += b0 * a0.y
+      s1_1 += b1 * a0.y
+      s2_0 += b0 * a0.z
+      s2_1 += b1 * a0.z
+      s3_0 += b0 * a0.w
+      s3_1 += b1 * a0.w
+      s4_0 += b0 * a1.x
+      s4_1 += b1 * a1.x
+      s5_0 += b0 * a1.y
+      s5_1 += b1 * a1.y
+      s6_0 += b0 * a1.z
+      s6_1 += b1 * a1.z
+      s7_0 += b0 * a1.w
+      s7_1 += b1 * a1.w
+    wait_for_group()
+    half = 1 - half
+  if top + row * 4 >= plan.rows or across + column >= plan.wide // 4
+    return
+  let wide = plan.wide // 4
+  let to = (top + row * 4) * wide + across + column
+  if plan.more == 1
+    s0_0 += product[to + 0 * wide]
+    s0_1 += product[to + 0 * wide + 1]
+    s1_0 += product[to + 1 * wide]
+    s1_1 += product[to + 1 * wide + 1]
+    s2_0 += product[to + 2 * wide]
+    s2_1 += product[to + 2 * wide + 1]
+    s3_0 += product[to + 3 * wide]
+    s3_1 += product[to + 3 * wide + 1]
+    s4_0 += product[to + 4 * wide]
+    s4_1 += product[to + 4 * wide + 1]
+    s5_0 += product[to + 5 * wide]
+    s5_1 += product[to + 5 * wide + 1]
+    s6_0 += product[to + 6 * wide]
+    s6_1 += product[to + 6 * wide + 1]
+    s7_0 += product[to + 7 * wide]
+    s7_1 += product[to + 7 * wide + 1]
+  product[to + 0 * wide] = s0_0
+  product[to + 0 * wide + 1] = s0_1
+  product[to + 1 * wide] = s1_0
+  product[to + 1 * wide + 1] = s1_1
+  product[to + 2 * wide] = s2_0
+  product[to + 2 * wide + 1] = s2_1
+  product[to + 3 * wide] = s3_0
+  product[to + 3 * wide + 1] = s3_1
+  product[to + 4 * wide] = s4_0
+  product[to + 4 * wide + 1] = s4_1
+  product[to + 5 * wide] = s5_0
+  product[to + 5 * wide + 1] = s5_1
+  product[to + 6 * wide] = s6_0
+  product[to + 6 * wide + 1] = s6_1
+  product[to + 7 * wide] = s7_0
+  product[to + 7 * wide + 1] = s7_1
+
+shared multiply_small_blocks_lefts: [vec4] of 256
+shared multiply_small_blocks_rights: [vec4] of 256
+
+# Fetches 16 steps of the first table for a group: step after step, with four rows in each `vec4`.
+shader fn multiply_small_blocks_left(top: int, me: int, at: int)
+  if plan.turned == 1
+    let i = me
+    let row = top // 4 + i % 16
+    let x = vec4(0.0)
+    if row < plan.rows // 4
+      x = left[(at + i // 16) * (plan.rows // 4) + row]
+    multiply_small_blocks_lefts[i] = x
+  else
+    if me < 64
+      let j = me
+      let row = top + j // 4 * 4
+      let wide = plan.inner // 4
+      let u = vec4(0.0)
+      let y = vec4(0.0)
+      let z = vec4(0.0)
+      let w = vec4(0.0)
+      if row < plan.rows
+        let from = row * wide + at // 4 + j % 4
+        u = left[from]
+        y = left[from + wide]
+        z = left[from + 2 * wide]
+        w = left[from + 3 * wide]
+      let place = j % 4 * 64 + j // 4
+      multiply_small_blocks_lefts[place] = vec4(u.x, y.x, z.x, w.x)
+      multiply_small_blocks_lefts[place + 16] = vec4(u.y, y.y, z.y, w.y)
+      multiply_small_blocks_lefts[place + 32] = vec4(u.z, y.z, z.z, w.z)
+      multiply_small_blocks_lefts[place + 48] = vec4(u.w, y.w, z.w, w.w)
+
+# The same for the second table, with four columns in each `vec4`.
+shader fn multiply_small_blocks_right(across: int, me: int, at: int)
+  if plan.turned == 2
+    if me < 64
+      let j = me
+      let column = across * 4 + j // 4 * 4
+      let wide = plan.inner // 4
+      let u = vec4(0.0)
+      let y = vec4(0.0)
+      let z = vec4(0.0)
+      let w = vec4(0.0)
+      if column < plan.wide
+        let from = column * wide + at // 4 + j % 4
+        u = right[from]
+        y = right[from + wide]
+        z = right[from + 2 * wide]
+        w = right[from + 3 * wide]
+      let place = j % 4 * 64 + j // 4
+      multiply_small_blocks_rights[place] = vec4(u.x, y.x, z.x, w.x)
+      multiply_small_blocks_rights[place + 16] = vec4(u.y, y.y, z.y, w.y)
+      multiply_small_blocks_rights[place + 32] = vec4(u.z, y.z, z.z, w.z)
+      multiply_small_blocks_rights[place + 48] = vec4(u.w, y.w, z.w, w.w)
+  else
+    let i = me
+    let column = across + i % 16
+    let x = vec4(0.0)
+    if column < plan.wide // 4
+      x = right[(at + i // 16) * (plan.wide // 4) + column]
+    multiply_small_blocks_rights[i] = x
+
+# The same with 4 rows by 4 columns, and 64 by 64 for a group. It reads more, but small tables then have enough groups to keep the whole card busy.
+compute fn multiply_small_blocks(index: int) of 256
+  let group = index // 256
+  let me = index % 256
+  let groups = (plan.wide + 63) // 64
+  let top = group // groups * 64
+  let across = group % groups * 16
+  let row = me // 16 * 1
+  let column = me % 16 * 1
+  let s0_0 = vec4(0.0)
+  let s1_0 = vec4(0.0)
+  let s2_0 = vec4(0.0)
+  let s3_0 = vec4(0.0)
+  let at = 0
+  while at < plan.inner
+    multiply_small_blocks_left(top, me, at)
+    multiply_small_blocks_right(across, me, at)
+    wait_for_group()
+    for k in 0..16
+      let i = k * 16 + row
+      let j = k * 16 + column
+      let a0 = multiply_small_blocks_lefts[i]
+      let b0 = multiply_small_blocks_rights[j]
+      s0_0 += b0 * a0.x
+      s1_0 += b0 * a0.y
+      s2_0 += b0 * a0.z
+      s3_0 += b0 * a0.w
+    wait_for_group()
+    at += 16
+  if top + row * 4 >= plan.rows or across + column >= plan.wide // 4
+    return
+  let wide = plan.wide // 4
+  let to = (top + row * 4) * wide + across + column
+  if plan.more == 1
+    s0_0 += product[to + 0 * wide]
+    s1_0 += product[to + 1 * wide]
+    s2_0 += product[to + 2 * wide]
+    s3_0 += product[to + 3 * wide]
+  product[to + 0 * wide] = s0_0
+  product[to + 1 * wide] = s1_0
+  product[to + 2 * wide] = s2_0
+  product[to + 3 * wide] = s3_0
+
+# Tables with fewer places in the result than this are for the small blocks.
+const many_places = 400000
+
+# How many to start for a table with these sizes.
+fn starts_of(rows: int, wide: int, small: bool) -> int
+  let side = 128
+  if small
+    side = 64
+  return (rows + side - 1) // side * ((wide + side - 1) // side) * 256

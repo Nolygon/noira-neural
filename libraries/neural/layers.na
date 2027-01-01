@@ -4,6 +4,7 @@
 # Each layer first lets the new word look at all words so far (`look`), and then thinks about what it saw (`think`). Both add their
 # result to the numbers of the word. This is how Llama and Qwen 2 work, and many others are close to it. In Granite 4, most layers don't look at
 # the words but keep a state of them (`flow_on`), as Mamba 2 does.
+use card
 use gguf
 use neural
 use formats
@@ -177,6 +178,13 @@ fn new_talk_of(m: Model, room: int) -> Talk
 # together, which gives the same bits as one after the other and takes less time.
 fn feed(m: Model, s: Talk, tokens: [int])
   s.guessed = []
+  let card = s.on_card
+  if card
+    feed_card(m, card, tokens, s.used, s.scores) else problem
+      s.trouble = problem.message
+    push_all(s.told, tokens)
+    s.used += length(tokens)
+    return
   let from = 0
   while from < length(tokens)
     let words = min(most_words, length(tokens) - from)

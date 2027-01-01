@@ -13,10 +13,10 @@ noira build main.na --out build/noira-neural
 - `gguf.na` opens a file, reads what is in it and trusts nothing there. The weights stay in the file.
 - `tokens.na` turns text into tokens and back. `letters.txt` says which characters are letters, and which are numbers.
 - `layers.na` is the model itself. It never asks for the format of weights or for the device.
-- `formats.na` has the formats of weights, and `cpu.na` all the math for the processor. `states.na` has that for layers that keep a state, as Mamba 2 does.
+- `formats.na` has the formats of weights, and `cpu.na` all the math for the processor. `eights.na` has that for the formats in Q4_K_M files, and `states.na` for layers that keep a state, as Mamba 2 does.
 - `pick.na` picks the next token, and `guess.na` guesses some that could follow, so that the layers can work on them together.
 
-**A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `multiply` in `cpu.na`. **A new device** gets files with the functions of `cpu.na` and `states.na`. Neither changes `layers.na`.
+**A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `dot_rows` in `cpu.na`. **A new device** gets files with the functions of `cpu.na`, `eights.na` and `states.na`. Neither changes `layers.na`.
 
 ## Comparing with llama.cpp
 
@@ -27,6 +27,8 @@ python3 tests/make_models.py tests
 ./reference tests/q8_0.gguf 1 20 < tests/text.txt | sed '$d' > tests/q8_0.txt
 ./reference tests/q8_0.gguf 1 1 < tests/one.txt | sed '$d' > tests/q8_0-one.txt
 ```
+
+The answers for `q4_k_m.gguf` come from the same model with 32-bit numbers, which `tests/as_f32.py` makes.
 
 `compare.na` does the same with any model and text:
 

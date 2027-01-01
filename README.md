@@ -1,12 +1,12 @@
 # noira-neural
 
-Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 290 KB and needs nothing else.
+Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 350 KB and needs nothing else.
 
-**Status:** the first version. It works and is checked against llama.cpp. With 8 and 4 bits it is mostly faster than llama.cpp built for AVX2, and with 16 bits it reads questions more slowly. Names can still change.
+**Status:** the first version. It works and is checked against llama.cpp. With `Q8_0` and `Q4_0` it is faster than llama.cpp built for AVX2. With 16 bits it reads questions more slowly, and `Q4_K_M` is new and still slow. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.204 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.211 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -46,7 +46,7 @@ fn main()
 |---|---|
 | Files | GGUF, version 2 and 3. The weights stay in the file, and the system only loads what is used |
 | Models | The kinds `llama`, `qwen2` and `granitehybrid`, which mixes Mamba 2 with attention. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M and [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) |
-| Weights | 32 and 16 bits, and 8 and 4 bits as `Q8_0` and `Q4_0` |
+| Weights | 32 and 16 bits, 8 bits as `Q8_0`, 4 bits as `Q4_0`, and files with `Q4_K_M` in their name, which mix `Q4_K`, `Q6_K` and sometimes `Q5_0` |
 | Tokens | The ways of Qwen 2, SmolLM and Granite 4. Models that cut text in another way, such as Llama 3, are refused for now |
 | Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere |
 
@@ -67,15 +67,16 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 
 | Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
 |---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 80 / 56 | 179 / 148 | 321 / 297 | 1,007 / 1,081 | 246 / 216 |
-| Qwen2.5 0.5B, 8 bits | 25 / 16 | 73 / 45 | 106 / 99 | 377 / 382 | 614 / 740 |
-| Qwen2.5 0.5B, 4 bits | 30 / 25 | 94 / 56 | 135 / 104 | 444 / 383 | 442 / 696 |
+| SmolLM2 135M, 8 bits | 86 / 57 | 227 / 187 | 380 / 313 | 1,186 / 1,134 | 244 / 216 |
+| Qwen2.5 0.5B, 8 bits | 25 / 18 | 75 / 50 | 133 / 103 | 445 / 387 | 610 / 740 |
+| Qwen2.5 0.5B, 4 bits | 29 / 25 | 91 / 63 | 186 / 108 | 596 / 405 | 438 / 697 |
 | Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
-| Granite 4.0 H 350M, 8 bits | 33 / 23 | 93 / 64 | 132 / 125 | 476 / 450 | 425 / 441 |
+| Granite 4.0 H 350M, 8 bits | 32 / 24 | 90 / 64 | 150 / 120 | 536 / 454 | 423 / 441 |
+| Qwen2.5 1.5B, Q4_K_M | 4 / 9 | 14 / 26 | 31 / 37 | 96 / 131 | 1,275 / 1,789 |
 
 Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
 
-The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
+The question has about 280 tokens, and 32 are written. For Granite it has 225, because it has nothing to add to the whole text, and for Q4_K_M 140. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
 These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself what that saves, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
 
@@ -83,7 +84,15 @@ With `--helper SMALL.gguf`, a smaller model with the same tokens guesses too, wh
 
 ### And PyTorch?
 
-PyTorch 2.16, held to AVX2, with Qwen2.5 0.5B as 32-bit numbers, on the same computer: with 4 cores it reads 479 tokens a second and writes 23, and with one core it reads 126 and writes 6. So noira-neural with 8 bits writes three to four times as fast, and PyTorch reads faster. Without that limit, PyTorch uses AVX-512 and more here, and reads much faster still. Its own way to 8 bits reads faster too, but made the model much worse: the surprise over the test's text went from 3.2 to 5.0.
+PyTorch 2.16 ran Qwen2.5 0.5B as 32-bit numbers on the same computer, held to AVX2:
+
+| | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores |
+|---|---|---|---|---|
+| noira-neural, 4 bits | 29 | 91 | 186 | 596 |
+| noira-neural, 8 bits | 25 | 75 | 133 | 445 |
+| PyTorch, 32 bits | 8 | 24 | 137 | 515 |
+
+So PyTorch still reads faster than 8 bits with 4 cores. Without that limit, it uses AVX-512 and more here, and reads much faster still. Its own way to 8 bits reads faster too, but made the model much worse: the surprise over the test's text went from 3.2 to 5.0.
 
 ## License
 

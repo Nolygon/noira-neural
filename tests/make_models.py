@@ -4,7 +4,7 @@ import random
 import struct
 import sys
 
-WIDTH, INNER, HEADS, SHARED, LAYERS = 64, 96, 4, 2, 2
+HEADS, SHARED, LAYERS = 4, 2, 2
 # For layers that keep a state.
 STATE, PARTS = 16, 4
 
@@ -25,18 +25,52 @@ def fact(name, kind, value):
     return text(name) + struct.pack("<I" + letter, code, value)
 
 
+def half(x):
+    return struct.unpack("<e", struct.pack("<e", x))[0]
+
+
+def pack_q4_K(x):
+    parts = [x[i:i + 32] for i in range(0, 256, 32)]
+    lows = [max(0, -min(p)) for p in parts]
+    sizes = [(max(p) + low) / 15 for p, low in zip(parts, lows)]
+    step, low_step = half(max(sizes) / 63), half(max(lows) / 63)
+    a, b = [min(63, round(s / step)) for s in sizes], [min(63, round(low / low_step)) for low in lows]
+    n = [max(0, min(15, round((v + low_step * b[i]) / (step * max(a[i], 1))))) for i, p in enumerate(parts) for v in p]
+    head = [a[i] | a[i + 4] >> 4 << 6 for i in range(4)] + [b[i] | b[i + 4] >> 4 << 6 for i in range(4)]
+    head += [a[i + 4] & 15 | (b[i + 4] & 15) << 4 for i in range(4)]
+    return struct.pack("<ee140B", step, low_step, *head, *(n[q + i] | n[q + 32 + i] << 4 for q in range(0, 256, 64) for i in range(32)))
+
+
+def pack_q6_K(x):
+    sizes = [max(map(abs, x[i:i + 16])) / 31 for i in range(0, 256, 16)]
+    step = half(max(sizes) / 127)
+    # Some sizes are below 0, as in real files.
+    sizes = [max(1, min(127, round(s / step))) * (-1) ** i for i, s in enumerate(sizes)]
+    n = [max(-32, min(31, round(v / (step * sizes[i // 16])))) + 32 for i, v in enumerate(x)]
+    low = [n[q + i] & 15 | (n[q + 64 + i] & 15) << 4 for q in (0, 128) for i in range(64)]
+    high = [sum((n[q + k * 32 + i] >> 4) << 2 * k for k in range(4)) for q in (0, 128) for i in range(32)]
+    return struct.pack("<192B16be", *low, *high, *sizes, step)
+
+
 def pack(kind, row):
     if kind == "f32":
         return struct.pack(f"<{len(row)}f", *row)
     if kind == "f16":
         return struct.pack(f"<{len(row)}e", *row)
     out = b""
+    if kind in ("q4_K", "q6_K"):
+        return b"".join((pack_q4_K if kind == "q4_K" else pack_q6_K)(row[at:at + 256]) for at in range(0, len(row), 256))
     for at in range(0, len(row), 32):
         block = row[at:at + 32]
         most = max(block, key=abs)
         if kind == "q8_0":
             scale = abs(most) / 127
             out += struct.pack("<e32b", scale, *(max(-127, min(127, round(x / scale))) for x in block))
+        elif kind == "q5_0":
+            scale = most / -16
+            n = [max(0, min(31, int(x / scale + 16.5))) for x in block]
+            fifth = sum((x >> 4) << i for i, x in enumerate(n))
+            out += struct.pack("<eI16B", scale, fifth, *(n[i] & 15 | (n[i + 16] & 15) << 4 for i in range(16)))
         else:
             scale = most / -8
             n = [max(0, min(15, int(x / scale + 8.5))) for x in block]
@@ -46,6 +80,8 @@ def pack(kind, row):
 
 def model(path, arch, cut, kind, tied):
     hybrid = arch == "granitehybrid"
+    # Weights with 256 together need a wider model, and files with them mix formats.
+    WIDTH, INNER = (256, 512) if kind == "q4_K" else (64, 96)
     rnd = random.Random(arch + kind)
     signs, more = [], 256
     for b in range(256):
@@ -98,9 +134,13 @@ def model(path, arch, cut, kind, tied):
             tables += [(f"blk.{i}.attn_{n}.bias", a, 0, "f32") for n, a in [("q", WIDTH), ("k", each), ("v", each)]]
     head, data = b"", b""
     for name, columns, rows, how in tables:
+        if how == "q4_K" and any(n in name for n in ("attn_v", "ffn_down", "output.w")):
+            how = "q6_K"
+        if how == "q4_K" and "attn_q" in name:
+            how = "q5_0"
         data += bytes(-len(data) % 32)
         sizes = [columns, rows] if rows else [columns]
-        head += text(name) + struct.pack(f"<I{len(sizes)}QIQ", len(sizes), *sizes, {"f32": 0, "f16": 1, "q4_0": 2, "q8_0": 8}[how], len(data))
+        head += text(name) + struct.pack(f"<I{len(sizes)}QIQ", len(sizes), *sizes, {"f32": 0, "f16": 1, "q4_0": 2, "q5_0": 6, "q8_0": 8, "q4_K": 12, "q6_K": 14}[how], len(data))
         # A state has to fade, so what says how fast is below 0.
         middle, wide = (1.0, 0.2) if "norm" in name else (-1.0, 0.2) if "ssm_a" in name else (0.0, 0.2)
         for _ in range(max(rows, 1)):
@@ -116,3 +156,4 @@ model(sys.argv[1] + "/q8_0.gguf", "qwen2", "qwen2", "q8_0", False)
 model(sys.argv[1] + "/q4_0.gguf", "llama", "smollm", "q4_0", False)
 model(sys.argv[1] + "/hybrid.gguf", "granitehybrid", "dbrx", "f32", True)
 model(sys.argv[1] + "/hybrid-q8_0.gguf", "granitehybrid", "dbrx", "q8_0", True)
+model(sys.argv[1] + "/q4_k_m.gguf", "llama", "smollm", "q4_K", False)

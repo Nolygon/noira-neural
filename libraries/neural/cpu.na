@@ -4,12 +4,14 @@
 # Weights with 8 or 4 bits are multiplied as whole numbers. For that, `pack` turns the numbers of a layer into whole numbers with 8 bits
 # first, in blocks of 32 with a scale for each. The sum of a block is exact, so the results are the same on every processor.
 use formats
+use eights
 use curves
 
 # How many tokens go through the layers together. More of them use each piece of weights more often while it is in the cache.
 const most_words = 128
 
-# How many of them are multiplied with a row of weights together. `multiply` takes one word, or this many, or a multiple of it.
+# How many of them are multiplied with a row of weights together. When the last ones are fewer, what lies behind them in the room for words
+# fills the group, and nobody looks at what comes out of that.
 const group_of_words = 4
 
 # With up to so many words, weights with 8 or 4 bits stay in the order of the file.
@@ -21,13 +23,21 @@ const rows_together = 8
 # How many bytes of weights are used for all words before the next ones. They stay in the fastest cache.
 const piece = 16384
 
+record Kept numbers:[number]
+
 # What `pack` makes of the numbers of one word, or of some that are multiplied together. Weights with 8 or 4 bits need whole numbers in
-# `packed`, with a scale for each block and 8 times its sum in `less`. Weights with 16 bits need `mixed`, where the words take turns.
-record Group packed:bytes scales:[number] less:[number] mixed:[number]
+# `packed`, with a scale for each block, 8 times its sum in `less`, and the sum times the scale in `lows`. Weights with 16 bits need `mixed`, where the words take turns.
+record Group packed:bytes scales:[number] less:[number] lows:[number] mixed:[number]
 
 # Room to work in. `packs` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word, and gets
 # longer when a table needs it.
 record Cpu packs=false mixes=false groups:[Group] sums:[number]
+
+# How many words the math works on for so many: one alone, or full groups.
+fn whole_groups(words: int) -> int
+  if words == 1
+    return 1
+  return (words + group_of_words - 1) // group_of_words * group_of_words
 
 fn new_cpu(packs: bool, mixes: bool) -> Cpu
   let c = Cpu(packs=packs, mixes=mixes)
@@ -35,26 +45,29 @@ fn new_cpu(packs: bool, mixes: bool) -> Cpu
     push(c.groups, Group())
   return c
 
-# Each row of the table times the numbers of each word, added up. `pack` comes before, once for
-# all tables with the same `x`. `x` has `words` times as many numbers as the table has columns, one word after the other, and `out` gets the sums of all rows for the first word, then those for the second, and so on. All cores work on it, and
-# read the weights where they are in the file.
+# Each row of the table times the numbers of each word, added up. `pack` comes before, once for all tables with the same `x`. `x` has the numbers
+# of one word after the other, as many for each as the table has columns, and room for full groups of words. `out` gets the sums of all rows for
+# the first word, then those for the second, and so on. All cores work on it, and read the weights where they are in the file.
 fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number])
-  expect(words == 1 or words <= most_words and words % group_of_words == 0)
-  expect(length(x) >= t.columns * words)
+  let whole = whole_groups(words)
+  expect(words > 0 and words <= most_words)
+  expect(length(x) >= t.columns * whole)
   expect(length(out) >= t.rows * words)
-  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=words)
+  prepare(file, t)
+  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=whole, begin=t.at)
+  let ready = t.ready
   let from = t.at
   let rows = t.rows
   let groups = c.groups
   let many = rows_in_piece(rows, t.format)
-  let width = many * words
+  let width = many * whole
   let parts = (rows + many - 1) // many
   if length(c.sums) < parts * width
     c.sums = filled(parts * width, 0.0)
   let sums = c.sums
   for part in 0..parts at once
     let first = part * many
-    let mine = dot_rows(work, file, from + first * work.size, min(many, rows - first), many, x, groups)
+    let mine = dot_rows(work, file, from + first * work.size, min(many, rows - first), many, x, groups, ready)
     for i in 0..width
       sums[part * width + i] = mine[i]
   for w in 0..words at once
@@ -68,10 +81,11 @@ fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number
     for r in 0..rows
       out[w * rows + r] = mine[r]
 
-record Work format=Format.f32 columns=0 size=0 words=0
+# `begin` is where the table begins.
+record Work format=Format.f32 columns=0 size=0 words=0 begin=0
 
 fn is_packed(format: Format) -> bool
-  return format == Format.q8_0 or format == Format.q4_0
+  return format != Format.f32 and format != Format.f16
 
 # Each table is cut into about three pieces for each core. With more of them, the cores would share out the weights and the words of the same
 # piece of memory, and wait for each other. 12 rows are four times three, and three times four.
@@ -84,7 +98,7 @@ fn rows_in_piece(rows: int, format: Format) -> int
 
 # Some rows that follow each other, for all words: item `w * rows + r` is what row `r` gives for word `w`. The
 # last piece of a table can have fewer rows than there is `room` for.
-fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number], groups: [Group]) -> [number]
+fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number], groups: [Group], ready: bytes) -> [number]
   let out = filled(room * work.words, 0.0)
   match work.format
     Format.f32
@@ -104,6 +118,8 @@ fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number
           few_words_packed(work, file, from, rows, groups, out)
         else
           many_words_packed(work, file, from, rows, groups, out)
+    Format.q5_0, Format.q4_k, Format.q6_k
+      eights(work, file, from, rows, groups, ready, out)
   return out
 
 # Four rows together, and then those that are left.
@@ -275,8 +291,12 @@ fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out:
   expect(length(x) >= gate.columns and gate.columns == up.columns)
   expect(length(out) >= gate.rows and gate.rows == up.rows)
   let groups = c.groups
-  let work = Work(format=gate.format, columns=gate.columns, size=gate.row_bytes, words=1)
-  let up_work = Work(format=up.format, columns=up.columns, size=up.row_bytes, words=1)
+  prepare(file, gate)
+  prepare(file, up)
+  let work = Work(format=gate.format, columns=gate.columns, size=gate.row_bytes, words=1, begin=gate.at)
+  let up_work = Work(format=up.format, columns=up.columns, size=up.row_bytes, words=1, begin=up.at)
+  let ready = gate.ready
+  let up_ready = up.ready
   let from = gate.at
   let up_from = up.at
   let rows = gate.rows
@@ -288,8 +308,8 @@ fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out:
   for part in 0..parts at once
     let first = part * many
     let count = min(many, rows - first)
-    let g = dot_rows(work, file, from + first * work.size, count, many, x, groups)
-    let u = dot_rows(up_work, file, up_from + first * up_work.size, count, many, x, groups)
+    let g = dot_rows(work, file, from + first * work.size, count, many, x, groups, ready)
+    let u = dot_rows(up_work, file, up_from + first * up_work.size, count, many, x, groups, up_ready)
     let both = gated(g, u, many)
     for i in 0..many
       sums[part * many + i] = both[i]
@@ -331,7 +351,7 @@ fn pack(c: Cpu, x: [number], columns: int, words: int)
       groups[0] = pack_group(x, 0, columns, 1, true, false)
     return
   let mixes = c.mixes
-  for g in 0..words // group_of_words at once
+  for g in 0..whole_groups(words) // group_of_words at once
     groups[g] = pack_group(x, g * group_of_words * columns, columns, group_of_words, packs, mixes)
 
 fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes: bool) -> Group
@@ -349,6 +369,7 @@ fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes
     g.packed = bytes(blocks * words * 32)
     g.scales = filled(blocks * words, 0.0)
     g.less = filled(blocks * words, 0.0)
+    g.lows = filled(blocks * words, 0.0)
     for w in 0..words
       for b in 0..blocks
         pack_block(g, x, at + w * columns + b * 32, b * words + w)
@@ -367,11 +388,12 @@ fn pack_block(g: Group, x: [number], at: int, to: int)
   let sum = 0
   # A number this large has no room for a fraction, so adding it rounds to the nearest whole number, and to the even one for a half.
   for i in 0..32
-    let whole = int(x[at + i] * by + 12582912.0 - 12582912.0)
-    put_byte(packed, first + i, bit_and(whole, 255))
-    sum += whole
+    put_byte(packed, first + i, bit_and(int(x[at + i] * by + 12582912.0 - 12582912.0), 255))
+  for i in 0..32
+    sum += bit_xor(get_byte(packed, first + i), 128) - 128
   g.scales[to] = with_16_bits(scale)
   g.less[to] = number(sum * 8)
+  g.lows[to] = g.scales[to] * number(sum)
 
 # The loops below are written for the processor: Noira works on all products of a block together. A row has one sum, and adds the whole block to
 # it each time, so a word gets the same bits alone and with others. `noira check main.na --speed neural` says when a change makes one slow.

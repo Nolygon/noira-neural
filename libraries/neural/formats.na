@@ -3,11 +3,16 @@
 #
 # `q8_0` and `q4_0` keep 32 weights together in a block: a scale with 16 bits, and then 32 whole numbers with 8 or 4 bits. A weight is its
 # whole number times the scale. With 4 bits, 8 is taken away first. The first 16 are in the low halves of the bytes, and
-# the others in the high halves.
-enum Format f32 f16 q8_0 q4_0
+# the others in the high halves. `q5_0` has a fifth bit for each weight in front of those.
+#
+# `q4_k` and `q6_k` keep 256 weights together, and `eights.na` explains them. Files named Q4_K_M use both.
+use eights
 
-# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file.
-record Table name="" format=Format.f32 columns=0 rows=0 row_bytes=0 at=0
+enum Format f32 f16 q8_0 q5_0 q4_0 q6_k q4_k
+
+# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file. `ready` is empty until
+# `eights.na` needs it.
+record Table name="" format=Format.f32 columns=0 rows=0 row_bytes=0 at=0 ready:bytes
 
 # The number that GGUF has for a format.
 fn format_of(kind: int) -> Format or mistake
@@ -17,17 +22,25 @@ fn format_of(kind: int) -> Format or mistake
     return Format.f16
   if kind == 2
     return Format.q4_0
+  if kind == 6
+    return Format.q5_0
+  if kind == 12
+    return Format.q4_k
+  if kind == 14
+    return Format.q6_k
   if kind == 8
     return Format.q8_0
-  fail f"number {kind}. These work: F32, F16, Q8_0 and Q4_0."
+  fail f"number {kind}. These work: F32, F16, Q8_0, Q5_0, Q4_0, Q6_K and Q4_K."
 
 # How many weights belong together.
 fn block_of(format: Format) -> int
   match format
     Format.f32, Format.f16
       return 1
-    Format.q8_0, Format.q4_0
+    Format.q8_0, Format.q5_0, Format.q4_0
       return 32
+    Format.q6_k, Format.q4_k
+      return 256
 
 fn block_bytes(format: Format) -> int
   match format
@@ -37,8 +50,14 @@ fn block_bytes(format: Format) -> int
       return 2
     Format.q8_0
       return 34
+    Format.q5_0
+      return 22
     Format.q4_0
       return 18
+    Format.q6_k
+      return 210
+    Format.q4_k
+      return 144
 
 # The nearest number above 0 that fits into 16 bits, for those that aren't too large for it.
 fn with_16_bits(x: number) -> number
@@ -75,6 +94,33 @@ fn unpack(format: Format, raw: bytes, at: int, count: int, out: [number])
           let two = get_byte(raw, at + b * 18 + 2 + i)
           out[b * 32 + i] = scale * number(bit_and(two, 15) - 8)
           out[b * 32 + 16 + i] = scale * number(shift_right(two, 4) - 8)
+    Format.q5_0
+      let block = bytes(34)
+      for b in 0..count // 32
+        five_bits(raw, at + b * 22, 1, block, 0)
+        let scale = get_number16(block, 0)
+        for i in 0..32
+          out[b * 32 + i] = scale * number(bit_xor(get_byte(block, 2 + i), 128) - 128)
+    Format.q6_k
+      let whole = bytes(2048)
+      for b in 0..count // 256
+        let from = at + b * 210
+        read_q6(raw, from, 0, 1, 1, whole)
+        for i in 0..256
+          let size = number(bit_xor(get_byte(raw, from + 192 + i // 16), 128) - 128)
+          out[b * 256 + i] = get_number16(raw, from + 208) * size * number(bit_xor(get_byte(whole, i), 128) - 128)
+    Format.q4_k
+      let ready = bytes(ready_piece)
+      for b in 0..count // 256
+        let from = at + b * 144
+        ready_q4(raw, from, ready, 0, 0)
+        for i in 0..256
+          let two = get_byte(raw, from + 16 + i // 64 * 32 + i % 32)
+          if i // 32 % 2 == 1
+            two = shift_right(two, 4)
+          let size = number(get_byte(ready, i // 32 * 8))
+          let least = number(get_byte(ready, 64 + i // 32 * 8))
+          out[b * 256 + i] = get_number16(raw, from) * size * number(bit_and(two, 15)) - get_number16(raw, from + 2) * least
 
 fn half(bits: int) -> number
   let raw = bytes(2)

@@ -14,7 +14,7 @@ use pick
 use curves
 use guess
 
-const version = "0.0.11"
+const version = "0.0.12"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 smollm
@@ -47,12 +47,18 @@ record Kept numbers:[number]
 # picked, but that the layers haven't seen, and `held` has the first bytes of a character that isn't whole yet.
 #
 # `told` are the tokens so far. With `guesses`, the layers also get some tokens that could come next, which `guess.na` explains. The answer
-# comes sooner then, and is the same. `guessed` are those that weren't needed yet, `ahead` has the scores after each, and `misses` counts how
-# often in a row all of them were wrong.
-record Talk room=0 used=0 keys:[Kept] values:[Kept] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] misses=0 ahead:[number]
+# comes sooner then, and is the same. `guessed` are those of the last `guesses_made` that weren't needed yet, and `ahead` has the scores after
+# each. `way` is how they were found, and `ways` has how well each way did.
+record Talk room=0 used=0 keys:[Kept] values:[Kept] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] ahead:[number] helper:Helper
   word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] gated:[number] upped:[number] row:[number] cos:[number] sin:[number]
   heat=0.0 few=40 enough=0.95 seed=1
   piece="" said=0 most=1000000000 waiting=-1 held=""
+
+# How many tokens a way to guess gave, and how many microseconds it took. Both count less the longer ago it was.
+record Way tokens=0.0 time=0.0
+
+# A smaller model that guesses for a larger one, and what it has seen so far.
+record Helper model:Model talk:Talk
 
 # A token, and how well it fits.
 record Choice score=0.0 token=0
@@ -79,6 +85,16 @@ fn new_talk(m: Model, room: int) -> Talk
   if room < 1 or room > m.longest
     room = m.longest
   return new_talk_of(m, room)
+
+# Lets a smaller model guess what the larger one will say, so that answers come sooner. They stay the same. Both need the same tokens, as the
+# sizes of Qwen2.5 have.
+fn help_with(m: Model, t: Talk, path: text) or mistake
+  let small = try open_model(path)
+  let same = min(length(small.names), length(m.names))
+  if slice(small.names, 0, same) != slice(m.names, 0, same) or small.words < m.words
+    fail f"`{path}` can't help, because it has other tokens."
+  let own = new_talk(small, t.room)
+  t.helper = Helper(model=small, talk=own)
 
 # Hands over text as it is, for the model to go on with.
 fn tell(m: Model, t: Talk, what: text) or mistake

@@ -3,64 +3,111 @@
 # A few tokens take little more time together than one alone. So the layers get the guesses along with the token that is certain, and give the
 # scores after each of them. Only the picked tokens count: a guess that isn't picked is forgotten, and the scores are the same bits as
 # without guesses. So the answer never changes, only the time.
+#
+# A smaller model with the same tokens can guess too, as the helper of a larger one. `help_with` adds it.
 use neural
 use layers
 use cpu
+use pick
+use curves
 
-const guesses = group_of_words - 1
+# With the token that is certain, as many as are multiplied together.
+const few_guesses = group_of_words - 1
+const many_guesses = 2 * group_of_words - 1
 
 # How many tokens are compared to find a place that is like now.
 const most_alike = 5
 
 # Goes on with one token, which was picked before.
+#
+# Guesses only save time when enough of them are right, and that depends on the model, the computer and the text. So each way to guess keeps
+# count of its time and of the tokens that came of it, and the fastest is used. The time never changes the answer.
 fn go_on(m: Model, t: Talk, token: int)
   if length(t.guessed) > 0 and t.guessed[0] == token
     # The layers have seen this one already.
     remove(t.guessed, 0)
     push(t.told, token)
     t.used += 1
-    t.misses = 0
-    show_scores_ahead(t, guesses - length(t.guessed))
+    t.ways[t.way].tokens += 1.0
+    show_scores_ahead(t, t.guesses_made - length(t.guessed))
     return
-  if length(t.guessed) == guesses
-    t.misses += 1
+  let start = clock()
+  while length(t.ways) <= way_helper
+    push(t.ways, Way())
   t.guessed = []
+  t.way = way_alone
   if t.guesses and t.used + group_of_words <= t.room
-    t.guessed = next_guesses(t, token)
-  if length(t.guessed) == 0
+    let found = most_like_now(t, token)
+    let repeats = way_alone
+    if found >= 0
+      repeats = alike(t.told, found, token) - 1
+    t.way = best_way(t, repeats)
+    if t.way == way_helper
+      t.guessed = guesses_of_helper(t, token)
+    else if t.way != way_alone
+      t.guessed = next_guesses(t, token, found)
+  t.guesses_made = length(t.guessed)
+  if t.guesses_made == 0
     feed(m, t, [token])
-    return
-  let all = [token]
-  push_all(all, t.guessed)
-  let keep = copy(t.guessed)
-  feed_ahead(m, t, all)
-  t.guessed = keep
-  show_scores_ahead(t, 0)
+  else
+    let all = [token]
+    push_all(all, t.guessed)
+    let keep = copy(t.guessed)
+    feed_ahead(m, t, all)
+    t.guessed = keep
+    show_scores_ahead(t, 0)
+  let way = t.ways[t.way]
+  # What was long ago counts less.
+  way.tokens = way.tokens * 0.9 + 1.0
+  way.time = way.time * 0.9 + number(clock() - start)
+
+# A token alone is the first way. Then come guesses from what was said before, for two tokens in a row that are the same, for three and so on,
+# and last the helper.
+const way_alone = 0
+const way_helper = most_alike
+
+# `repeats` is the way for what was said before, or `way_alone`.
+fn best_way(t: Talk, repeats: int) -> int
+  let best = way_alone
+  # The first tokens show how long one takes alone.
+  if t.ways[way_alone].tokens < 2.5
+    return best
+  for way in [repeats, way_helper]
+    if way == way_alone or way == way_helper and not t.helper
+      continue
+    let w = t.ways[way]
+    if w.time == 0.0 or w.tokens * t.ways[best].time > t.ways[best].tokens * w.time
+      best = way
+    else
+      # So that it gets another chance after a while.
+      w.time *= 0.98
+  if best != way_alone
+    t.ways[way_alone].time *= 0.98
+  return best
 
 fn show_scores_ahead(t: Talk, which: int)
   let from = which * length(t.scores)
   for i in 0..length(t.scores)
     t.scores[i] = t.ahead[from + i]
 
-# What came after the place that is most like now, and the latest of those. At least two tokens have to be the same, and three while the
-# guesses are bad. Without such a place, there are no guesses.
-fn next_guesses(t: Talk, token: int) -> [int]
-  let out: [int] = []
-  let count = length(t.told)
+# The place that is most like now, and the latest of those, or -1. At least two tokens have to be the same.
+fn most_like_now(t: Talk, token: int) -> int
   let needed = 2
-  if t.misses > 1
-    needed = 3
   let found = -1
-  let at = count - 1
+  let at = length(t.told) - 1
   while at > 0 and needed <= most_alike
     let same = alike(t.told, at, token)
     if same >= needed
       found = at
       needed = same + 1
     at -= 1
-  if found < 0
-    return out
-  for i in 0..guesses
+  return found
+
+# What came after that place.
+fn next_guesses(t: Talk, token: int, found: int) -> [int]
+  let out: [int] = []
+  let count = length(t.told)
+  for i in 0..few_guesses
     # What comes after the end is the token itself, and then the guesses so far.
     let from = found + 1 + i
     if from < count
@@ -79,3 +126,53 @@ fn alike(told: [int], at: int, token: int) -> int
   while same < most_alike and at - same >= 0 and told[at - same] == told[length(told) - same]
     same += 1
   return same
+
+# The helper says what it would pick. When it is sure of that, it goes on for longer, because more guesses at once take less time each.
+fn guesses_of_helper(t: Talk, token: int) -> [int]
+  let out: [int] = []
+  let h = t.helper
+  if not h
+    return out
+  let m = h.model
+  let own = h.talk
+  if not m or not own
+    return out
+  # What it guessed wrong is forgotten, and what it hasn't seen yet comes first.
+  let same = 0
+  while same < length(own.told) and same < length(t.told) and own.told[same] == t.told[same]
+    same += 1
+  while length(own.told) > same
+    pop(own.told)
+  own.used = same
+  if length(t.told) + 1 + many_guesses > own.room
+    return out
+  let next: [int] = []
+  for i in same..length(t.told)
+    push(next, t.told[i])
+  push(next, token)
+  feed(m, own, next)
+  let sure = 1.0
+  let most = few_guesses
+  if t.used + many_guesses < t.room
+    most = many_guesses
+  while true
+    let best = pick(own)
+    if length(out) < most
+      push(out, best)
+    sure *= share_of(own.scores, best)
+    if length(out) == most or length(out) == few_guesses and sure < 0.5
+      return out
+    feed(m, own, [best])
+  return out
+
+# The share that a token gets.
+fn share_of(scores: [number], token: int) -> number
+  let all: number64 = 0.0
+  let most = scores[token]
+  let far = filled(length(scores), 0.0)
+  for i in 0..length(scores)
+    far[i] = most - scores[i]
+  grow(far, length(far))
+  for i in 0..length(far)
+    all += number64(1.0 / (1.0 + far[i]))
+  return number(1.0 / all)

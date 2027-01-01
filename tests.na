@@ -121,9 +121,11 @@ fn test_guesses()
       let model = try neural.open_model(f"tests/{name}.gguf")
       let talks: [neural.Talk] = []
       let answers: [text] = []
-      for guesses in [true, false]
+      for how in ["guesses", "helper", ""]
         let talk = neural.new_talk(model, 0)
-        talk.guesses = guesses
+        talk.guesses = how != ""
+        if how == "helper"
+          try neural.help_with(model, talk, "tests/q4_0.gguf")
         talk.heat = heat
         talk.most = 60
         try neural.tell(model, talk, "the cat and the cat and the cat")
@@ -132,14 +134,15 @@ fn test_guesses()
           all += talk.piece
         push(answers, all)
         push(talks, talk)
-      expect(answers[0] == answers[1])
-      expect(talks[0].used == talks[1].used)
-      expect(talks[0].told == talks[1].told)
-      expect(talks[0].scores == talks[1].scores)
+      for i in 1..3
+        expect(answers[0] == answers[i])
+        expect(talks[0].used == talks[i].used)
+        expect(talks[0].told == talks[i].told)
+        expect(talks[0].scores == talks[i].scores)
       # A question after it starts from the same place.
       for talk in talks
         try neural.tell(model, talk, "the dog")
-      expect(talks[0].scores == talks[1].scores)
+      expect(talks[0].scores == talks[1].scores and talks[0].scores == talks[2].scores)
 
 fn test_no_room()
   let model = try neural.open_model("tests/f16.gguf")

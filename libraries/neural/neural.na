@@ -14,7 +14,7 @@ use pick
 use curves
 use guess
 
-const version = "0.0.9"
+const version = "0.0.10"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 smollm
@@ -28,7 +28,7 @@ record Layer look_norm:[number] query=0 key=0 value=0 look_out=0 query_bias:[num
 # `byte_of` turns their numbers back into bytes. `kinds` says what a token is: 3 and 4 are for signs such as the end of an answer.
 #
 # `width` is how many numbers stand for a word, and `each` how many of them a head looks at. Several heads can share the same keys, so there
-# are `shared` of those. With `halves`, the turning in `layers.na` pairs the first half of a head with the second.
+# are `shared` of those. With `halves`, `turn` in `cpu.na` pairs the first half of a head with the second.
 # `packs` and `mixes` say what the formats of the weights need from `pack` in `cpu.na`.
 record Model name="" chats=false file:bytes
   names:[text] kinds:[int] ids:{text: int} ranks:{text: int} signs:[text] byte_of:{int: int} letters:[int] digits:[int] cut=Cut.qwen2 end=-1 first=-1

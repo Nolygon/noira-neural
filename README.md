@@ -2,7 +2,7 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 170 KB and needs nothing else.
 
-**Status:** the first version. It works, and it is checked against llama.cpp, but it still reads long questions more slowly than llama.cpp in most cases. Names can still change.
+**Status:** the first version. It works, and it is checked against llama.cpp, and it is about as fast as llama.cpp, except for reading with 16-bit models and with small models on several cores. Names can still change.
 
 ## Try it
 
@@ -52,7 +52,7 @@ fn main()
 
 A file that it can't use gets a message that says why.
 
-Next come faster reading on several cores, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
+Next come faster 16-bit models, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
 
 ## Is it right?
 
@@ -67,10 +67,12 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 
 | Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
 |---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 56 / 54 | 175 / 150 | 262 / 295 | 699 / 1,095 | 244 / 216 |
-| Qwen2.5 0.5B, 8 bits | 19 / 17 | 59 / 47 | 93 / 98 | 300 / 385 | 611 / 740 |
-| Qwen2.5 0.5B, 4 bits | 19 / 23 | 67 / 55 | 122 / 103 | 368 / 384 | 438 / 696 |
-| Qwen2.5 0.5B, 16 bits | 12 / 14 | 35 / 37 | 54 / 96 | 171 / 368 | 1,051 / 1,302 |
+| SmolLM2 135M, 8 bits | 61 / 53 | 163 / 157 | 300 / 294 | 857 / 1,082 | 246 / 216 |
+| Qwen2.5 0.5B, 8 bits | 20 / 17 | 62 / 40 | 104 / 101 | 302 / 209 to 385 | 612 / 740 |
+| Qwen2.5 0.5B, 4 bits | 22 / 24 | 73 / 53 | 129 / 103 | 419 / 384 | 440 / 697 |
+| Qwen2.5 0.5B, 16 bits | 13 / 14 | 42 / 40 | 62 / 99 | 221 / 371 | 1,057 / 1,302 |
+
+Other programs on the same computer change these numbers, most of all with 4 cores. Where one tool varied a lot between runs, both ends are there.
 
 The question has about 280 tokens, and 32 are written. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 

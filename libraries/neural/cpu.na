@@ -18,19 +18,19 @@ const few_words = 8
 # How many rows are multiplied together at most.
 const rows_together = 8
 
-# A piece of a table for one core. With all tokens, it stays in the fastest cache.
+# How many bytes of weights are used for all words before the next ones. They stay in the fastest cache.
 const piece = 16384
 
 # What `pack` makes of the numbers of one word, or of some that are multiplied together. Weights with 8 or 4 bits need whole numbers in
 # `packed`, with a scale for each block and 8 times its sum in `less`. Weights with 16 bits need `mixed`, where the words take turns.
 record Group packed:bytes scales:[number] less:[number] mixed:[number]
 
-# Room to work in. `packs` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word.
+# Room to work in. `packs` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word, and gets
+# longer when a table needs it.
 record Cpu packs=false mixes=false groups:[Group] sums:[number]
 
-# `results` is how many numbers `multiply` gives at most for more than one token.
-fn new_cpu(packs: bool, mixes: bool, results: int) -> Cpu
-  let c = Cpu(packs=packs, mixes=mixes, sums=filled(results, 0.0))
+fn new_cpu(packs: bool, mixes: bool) -> Cpu
+  let c = Cpu(packs=packs, mixes=mixes)
   for i in 0..most_words // group_of_words
     push(c.groups, Group())
   return c
@@ -46,32 +46,25 @@ fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number
   let from = t.at
   let rows = t.rows
   let groups = c.groups
-  let sums = out
-  if words > 1
-    sums = c.sums
-  let many = rows_in_piece(t.row_bytes)
+  let many = rows_in_piece(rows, t.format)
   let width = many * words
-  for part in 0..rows // many at once
-    let mine = dot_rows(work, file, from + part * many * work.size, many, x, groups)
+  let parts = (rows + many - 1) // many
+  if length(c.sums) < parts * width
+    c.sums = filled(parts * width, 0.0)
+  let sums = c.sums
+  for part in 0..parts at once
+    let first = part * many
+    let mine = dot_rows(work, file, from + first * work.size, min(many, rows - first), many, x, groups)
     for i in 0..width
       sums[part * width + i] = mine[i]
-  let parts = rows // many
-  let done = parts * many
-  if done < rows
-    let rest = dot_rows(work, file, from + done * work.size, rows - done, x, groups)
-    for i in 0..length(rest)
-      sums[done * words + i] = rest[i]
-  if words == 1
-    return
   for w in 0..words at once
     let mine = filled(rows, 0.0)
     for part in 0..parts
-      let at = part * width + w * many
-      let to = part * many
-      for i in 0..many
-        mine[to + i] = sums[at + i]
-    for i in 0..rows - done
-      mine[done + i] = sums[done * words + w * (rows - done) + i]
+      let first = part * many
+      let count = min(many, rows - first)
+      let at = part * width + w * count
+      for i in 0..count
+        mine[first + i] = sums[at + i]
     for r in 0..rows
       out[w * rows + r] = mine[r]
 
@@ -80,12 +73,20 @@ record Work format=Format.f32 columns=0 size=0 words=0
 fn is_packed(format: Format) -> bool
   return format == Format.q8_0 or format == Format.q4_0
 
-fn rows_in_piece(size: int) -> int
-  return max(1, piece // (size * rows_together)) * rows_together
+# Each table is cut into about so many pieces. With more of them, the cores would share out the weights and the words of the same piece of
+# memory, and wait for each other. 12 rows are four times three, and three times four.
+const pieces = 24
 
-# Some rows that follow each other, for all words: item `w * rows + r` is what row `r` gives for word `w`.
-fn dot_rows(work: Work, file: bytes, from: int, rows: int, x: [number], groups: [Group]) -> [number]
-  let out = filled(rows * work.words, 0.0)
+fn rows_in_piece(rows: int, format: Format) -> int
+  let least = 12
+  if is_packed(format)
+    least = rows_together
+  return (rows + least * pieces - 1) // (least * pieces) * least
+
+# Some rows that follow each other, for all words: item `w * rows + r` is what row `r` gives for word `w`. The
+# last piece of a table can have fewer rows than there is `room` for.
+fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number], groups: [Group]) -> [number]
+  let out = filled(room * work.words, 0.0)
   match work.format
     Format.f32
       for w in 0..work.words
@@ -264,20 +265,22 @@ fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out:
   let up_work = Work(format=up.format, columns=up.columns, size=up.row_bytes, words=1)
   let from = gate.at
   let up_from = up.at
-  let many = rows_in_piece(gate.row_bytes + up.row_bytes)
-  for part in 0..gate.rows // many at once
-    let g = dot_rows(work, file, from + part * many * work.size, many, x, groups)
-    let u = dot_rows(up_work, file, up_from + part * many * up_work.size, many, x, groups)
+  let rows = gate.rows
+  let many = rows_in_piece(rows, gate.format)
+  let parts = (rows + many - 1) // many
+  if length(c.sums) < parts * many
+    c.sums = filled(parts * many, 0.0)
+  let sums = c.sums
+  for part in 0..parts at once
+    let first = part * many
+    let count = min(many, rows - first)
+    let g = dot_rows(work, file, from + first * work.size, count, many, x, groups)
+    let u = dot_rows(up_work, file, up_from + first * up_work.size, count, many, x, groups)
     let both = gated(g, u, many)
     for i in 0..many
-      out[part * many + i] = both[i]
-  let done = gate.rows // many * many
-  if done < gate.rows
-    let g = dot_rows(work, file, from + done * work.size, gate.rows - done, x, groups)
-    let u = dot_rows(up_work, file, up_from + done * up_work.size, gate.rows - done, x, groups)
-    let both = gated(g, u, length(g))
-    for i in 0..length(g)
-      out[done + i] = both[i]
+      sums[part * many + i] = both[i]
+  for r in 0..rows
+    out[r] = sums[r]
 
 # One row of a table as numbers.
 fn read_row(c: Cpu, file: bytes, t: Table, row: int, out: [number])
@@ -487,14 +490,16 @@ fn add(into: [number], x: [number], count: int)
 # Scales the numbers of each word so that the mean of their squares is 1, and then each number by its weight.
 fn normalize(x: [number], weights: [number], epsilon: number, words: int, out: [number])
   let width = length(weights)
-  for w in 0..words
-    let from = w * width
-    let sum: number64 = 0.0
+  for w in 0..words at once
+    let by = scale_of(x, w * width, width, epsilon)
     for i in 0..width
-      sum += number64(x[from + i] * x[from + i])
-    let by = 1.0 / sqrt(number(sum / number64(width)) + epsilon)
-    for i in 0..width
-      out[from + i] = x[from + i] * by * weights[i]
+      out[w * width + i] = x[w * width + i] * by * weights[i]
+
+fn scale_of(x: [number], from: int, width: int, epsilon: number) -> number
+  let sum: number64 = 0.0
+  for i in 0..width
+    sum += number64(x[from + i] * x[from + i])
+  return 1.0 / sqrt(number(sum / number64(width)) + epsilon)
 
 # Turns numbers into shares that add up to 1. Larger ones get much more.
 fn shares(x: [number], count: int)
@@ -513,62 +518,149 @@ fn shares(x: [number], count: int)
   for i in 0..count
     x[i] *= by
 
-# What a head of a model looks like. `count` is how many words there were before these, and `room` how many there can be. `sharing` heads have
-# the same keys.
-record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0
+# Turns pairs of numbers of a head by an angle that depends on the place of the word. That is how a model knows the order of words. With
+# `halves`, a pair is a number of the first half and one of the second, and otherwise two that are next to each other.
+fn turn(x: [number], at: int, size: int, halves: bool, cosines: [number], sines: [number], angles_at: int)
+  let half = size // 2
+  if halves
+    for i in 0..half
+      let left = x[at + i]
+      let right = x[at + half + i]
+      x[at + i] = left * cosines[angles_at + i] - right * sines[angles_at + i]
+      x[at + half + i] = left * sines[angles_at + i] + right * cosines[angles_at + i]
+    return
+  for i in 0..half
+    let left = x[at + 2 * i]
+    let right = x[at + 2 * i + 1]
+    x[at + 2 * i] = left * cosines[angles_at + i] - right * sines[angles_at + i]
+    x[at + 2 * i + 1] = left * sines[angles_at + i] + right * cosines[angles_at + i]
 
-# What each word learns from those before it and from itself, for each head. `keys` has a line of `room` places for each number of a key, so
-# that the loop goes along the words, eight at a time. `values` has one line for each word.
-fn attend(h: Heads, queries: [number], keys: [number], values: [number], out: [number])
-  let width = h.heads * h.size
-  let scale = 1.0 / sqrt(number(h.size))
+# What a head of a model looks like. `count` is how many words there were before these, and `room` how many there can be, which is a
+# multiple of `strip`. `sharing` heads have the same keys.
+record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0 halves=false
+
+# What is remembered of each word lies in strips, 16 numbers wide. For the keys, a strip has 16 words: the first number of each, then the
+# second of each. For the values, it has 16 numbers of a head: those of the first word, then those of the second. So the processor can work on
+# `panel` words with a strip at a time and keep all sums in registers.
+const strip = 16
+const panel = 5
+
+# How many words of the values go through that together. They stay in the fastest cache.
+const deep = 128
+
+# The next multiple of `strip`.
+fn strips_for(count: int) -> int
+  return (count + strip - 1) // strip * strip
+
+# Turns the keys of new words, and remembers them and the values.
+fn remember(h: Heads, key: [number], value: [number], cosines: [number], sines: [number], keys: [number], values: [number])
+  let shared = h.heads // h.sharing
   let size = h.size
-  # Each round is one head for one word.
-  for i in 0..h.words * h.heads at once
-    let word = i // h.heads
-    let head = i % h.heads
-    let from = head // h.sharing * h.size * h.room
-    let mine = one_head(queries, word * width + head * h.size, keys, values, from, h.room, h.count + word + 1, h.size, scale)
-    for d in 0..size
-      out[i * size + d] = mine[d]
+  for w in 0..h.words
+    let word = h.count + w
+    for head in 0..shared
+      let from = (w * shared + head) * size
+      turn(key, from, size, h.halves, cosines, sines, w * (size // 2))
+      let at = head * size * h.room
+      let to = at + word // strip * strip * size + word % strip
+      for d in 0..size
+        keys[to + d * strip] = key[from + d]
+      for d in 0..size
+        values[(head * strips_for(size) + d // strip * strip) * h.room + word * strip + d % strip] = value[from + d]
 
-fn one_head(queries: [number], query_at: int, keys: [number], values: [number], at: int, room: int, count: int, size: int, scale: number) -> [number]
-  let scores = filled(count, 0.0)
-  # Four numbers of the keys at a time, and then four words, so that the sums are written less often.
-  for four in 0..size // 4
-    let d = four * 4
-    let q0 = queries[query_at + d] * scale
-    let q1 = queries[query_at + d + 1] * scale
-    let q2 = queries[query_at + d + 2] * scale
-    let q3 = queries[query_at + d + 3] * scale
-    let k0 = at + d * room
-    let k1 = k0 + room
-    let k2 = k1 + room
-    let k3 = k2 + room
-    for i in 0..count
-      scores[i] += q0 * keys[k0 + i] + q1 * keys[k1 + i] + (q2 * keys[k2 + i] + q3 * keys[k3 + i])
-  for d in size // 4 * 4..size
-    let q = queries[query_at + d] * scale
-    let from = at + d * room
-    for i in 0..count
-      scores[i] += q * keys[from + i]
-  shares(scores, count)
-  let out = filled(size, 0.0)
-  for four in 0..count // 4
-    let i = four * 4
-    let s0 = scores[i]
-    let s1 = scores[i + 1]
-    let s2 = scores[i + 2]
-    let s3 = scores[i + 3]
-    let v0 = at + i * size
-    let v1 = v0 + size
-    let v2 = v1 + size
-    let v3 = v2 + size
+# What each word learns from those before it and from itself, for each head. The keys are turned already, and the queries not.
+fn attend(h: Heads, queries: [number], keys: [number], values: [number], cosines: [number], sines: [number], out: [number])
+  let width = h.heads * h.size
+  let size = h.size
+  let heads = h.heads
+  let words = h.words
+  let parts: [[number]] = []
+  for i in 0..(words + panel - 1) // panel * heads
+    push(parts, [])
+  # Each round is one head for some words.
+  for i in 0..length(parts) at once
+    parts[i] = one_head(h, i // heads * panel, i % heads, queries, keys, values, cosines, sines)
+  for i in 0..length(parts)
+    let first = i // heads * panel
+    let part = parts[i]
+    for w in first..min(first + panel, words)
+      let to = w * width + i % heads * size
+      let from = (w - first) * size
+      for d in 0..size
+        out[to + d] = part[from + d]
+
+# For up to `panel` words, from the word `first` on.
+fn one_head(h: Heads, first: int, head: int, queries: [number], keys: [number], values: [number], cosines: [number], sines: [number]) -> [number]
+  let size = h.size
+  let many = min(panel, h.words - first)
+  # One word alone doesn't need room for others.
+  let side = panel
+  if h.words == 1
+    side = 1
+  let scale = 1.0 / sqrt(number(size))
+  let query = filled(size, 0.0)
+  let asked = filled(size * side, 0.0)
+  for w in 0..many
+    let from = (first + w) * h.heads * size + head * size
     for d in 0..size
-      out[d] += s0 * values[v0 + d] + s1 * values[v1 + d] + (s2 * values[v2 + d] + s3 * values[v3 + d])
-  for i in count // 4 * 4..count
-    let share = scores[i]
-    let from = at + i * size
+      query[d] = queries[from + d] * scale
+    turn(query, 0, size, h.halves, cosines, sines, (first + w) * (size // 2))
     for d in 0..size
-      out[d] += share * values[from + d]
+      asked[d * side + w] = query[d]
+  let count = h.count + first + many
+  let strips = (count + strip - 1) // strip
+  let at = head // h.sharing * size * h.room
+  let tiles = filled(strips * strip * side, 0.0)
+  for s in 0..strips
+    if side == 1
+      one_strip(asked, 0, keys, at + s * strip * size, tiles, s * strip, size)
+    else
+      five_strips(asked, 0, keys, at + s * strip * size, tiles, s * strip * panel, size)
+  let scores = filled(strips * strip, 0.0)
+  # A word doesn't look at those after it, so they keep a share of 0.
+  let given = filled(count * side, 0.0)
+  for w in 0..many
+    for s in 0..strips
+      let from = (s * side + w) * strip
+      let to = s * strip
+      for i in 0..strip
+        scores[to + i] = tiles[from + i]
+    let own = h.count + first + w + 1
+    shares(scores, own)
+    for i in 0..own
+      given[i * side + w] = scores[i]
+  let parts = strips_for(size) // strip
+  let sums = filled(parts * strip * side, 0.0)
+  let done = 0
+  while done < count
+    let some = min(deep, count - done)
+    for s in 0..parts
+      let from = (head // h.sharing * parts + s) * strip * h.room + done * strip
+      if side == 1
+        one_strip(given, done, values, from, sums, s * strip, some)
+      else
+        five_strips(given, done * panel, values, from, sums, s * strip * panel, some)
+    done += some
+  let out = filled(size * panel, 0.0)
+  for w in 0..many
+    for d in 0..size
+      out[w * size + d] = sums[(d // strip * side + w) * strip + d % strip]
   return out
+
+# Five rows of 16 sums. Each step has a number for each row, which is multiplied with 16 numbers of the strip. Noira keeps all sums in
+# registers, and each sum is added up in the order of the steps.
+fn five_strips(a: [number], a_at: int, b: [number], b_at: int, tiles: [number], tile: int, steps: int)
+  for k in 0..steps
+    for r in 0..5
+      let by = a[a_at + k * 5 + r]
+      for c in 0..2
+        for j in 0..8
+          tiles[tile + r * 16 + c * 8 + j] = multiply_add(by, b[b_at + k * 16 + c * 8 + j], tiles[tile + r * 16 + c * 8 + j])
+
+# The same for one row.
+fn one_strip(a: [number], a_at: int, b: [number], b_at: int, tiles: [number], tile: int, steps: int)
+  for k in 0..steps
+    let by = a[a_at + k]
+    for c in 0..2
+      for j in 0..8
+        tiles[tile + c * 8 + j] = multiply_add(by, b[b_at + k * 16 + c * 8 + j], tiles[tile + c * 8 + j])

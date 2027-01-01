@@ -1,106 +1,45 @@
-# The math for formats that need some work before the processor can multiply them: `q4_k`, `q6_k` and `q5_0`. It always prepares eight rows of a
-# table, in room of its own, and then uses them for all words. `cpu.na` has the math for the simpler formats, and explains `Group`.
+# The math for formats that need some work before the processor can multiply them: `q4_k`, `q6_k` and `q5_0`. For several words,
+# it prepares eight rows of a table in room of its own. A single word uses the rows as they are in the file. `cpu.na` has the math for the simpler formats, and explains `Group`.
 #
 # `q4_k` and `q6_k` have 256 weights together. Each 32 or 16 of them have a size of their own with few bits, and all 256 a step for that.
 use cpu
 use formats
 
-# How many times 256 weights of each row are prepared before the words use them. They stay in the fastest cache. A single word
-# uses the rows as they are in the file, and only the sizes are prepared, so those can be more.
+# How many times 256 weights of each row are prepared before the words use them. They stay in the fastest cache. For a
+# single word, only the sizes are prepared, so those can be more.
 const most_together = 4
 const most_alone = 8
 
-# What the first multiplication of a table gets ready, for all others: the sizes of eight rows, and what is taken away. In the file, they are
-# spread over the bits of each row, and here each row has its turn. A piece is for 256 weights of each row: 128 bytes, then the steps of the eight
-# rows and those of what is taken away, with 32 bits each. This needs 11 to 17 bytes for each 100 of the table.
-const ready_piece = 192
-
 # Eight rows while they are used. `whole` has their weights in the order of the rows, and `mixed` has them in turns, as `mix_q8` in `cpu.na`
-# explains. A size is the number that a few weights are multiplied with: first that of each row, then the next of each row. What `least` has is
-# taken away. Each row also has a step for each 256 weights, which its sizes are multiplied with.
-record Eight whole:bytes mixed:bytes sizes:[number] least:[number] steps:[number] least_steps:[number]
+# explains. A size is the number that 16 or 32 weights are multiplied with, and what `least` has is taken away from them. Both still have to be
+# multiplied with a step, which each 256 weights of a row have. Item `s * rows + r` is the step of row `r` for the 256 weights `s`, and
+# `i * 32 + s * rows + r` is their size `i`. `taken` is what one word takes away from four rows, with room for eight. `all_sizes`
+# and `all_least` are for more words, as `with_steps` says. `words` has whole numbers with 32 bits from the file.
+record Eight whole:bytes mixed:bytes sizes:[number] least:[number] steps:[number] least_steps:[number] taken:[number] all_sizes:[number] all_least:[number] words:bytes
 
 # The sums of eight rows with up to four words, and what is taken away from them at the end.
 record Sums sums:[number] less:[number]
 
-record Part ready:bytes
-
-# Comes before every multiplication, and only does something at the first one.
-fn prepare(file: bytes, t: Table)
-  if (t.format == Format.q4_k or t.format == Format.q6_k) and length(t.ready) == 0
-    t.ready = get_ready(file, t)
-
-fn get_ready(file: bytes, t: Table) -> bytes
-  let pieces = t.columns // 256
-  let width = pieces * ready_piece
-  let parts = (t.rows + rows_together - 1) // rows_together
-  let out = bytes(parts * width)
-  let from = t.at
-  let size = t.row_bytes
-  let rows = t.rows
-  let format = t.format
-  let all: [Part] = []
-  for part in 0..parts
-    push(all, Part())
-  for part in 0..parts at once
-    let mine = bytes(width)
-    for r in 0..rows_together
-      let at = from + min(part * rows_together + r, rows - 1) * size
-      for s in 0..pieces
-        if format == Format.q4_k
-          ready_q4(file, at + s * 144, mine, s * ready_piece, r)
-        else
-          ready_q6(file, at + s * 210, mine, s * ready_piece, r)
-    all[part] = Part(ready=mine)
-  for part in 0..parts
-    let mine = all[part].ready
-    for i in 0..width
-      put_byte(out, part * width + i, get_byte(mine, i))
-  return out
-
-# 256 weights with 4 bits begin with two numbers with 16 bits: the step of the sizes and that of what is taken away. Then come eight of each with
-# 6 bits in 12 bytes: the low 6 bits of a byte are for the first four, and the other 2 bits belong to the last four, whose low 4 bits share the
-# last four bytes.
-fn ready_q4(raw: bytes, at: int, out: bytes, to: int, r: int)
-  let a = get_int32(raw, at + 4)
-  let b = get_int32(raw, at + 8)
-  let c = get_int32(raw, at + 12)
-  put_four(bit_and(a, 1061109567), out, to + r)
-  put_four(bit_or(bit_and(c, 252645135), bit_and(shift_right(a, 2), 808464432)), out, to + 32 + r)
-  put_four(bit_and(b, 1061109567), out, to + 64 + r)
-  put_four(bit_or(bit_and(shift_right(c, 4), 252645135), bit_and(shift_right(b, 2), 808464432)), out, to + 96 + r)
-  put_number(out, to + 128 + r * 4, get_number16(raw, at))
-  put_number(out, to + 160 + r * 4, get_number16(raw, at + 2))
-
-fn put_four(four: int, out: bytes, to: int)
-  put_byte(out, to, bit_and(four, 255))
-  put_byte(out, to + 8, bit_and(shift_right(four, 8), 255))
-  put_byte(out, to + 16, bit_and(shift_right(four, 16), 255))
-  put_byte(out, to + 24, bit_and(shift_right(four, 24), 255))
-
-# 256 weights with 6 bits have the low 4 bits of all, then the high 2 bits, then 16 sizes with 8 bits and their step.
-fn ready_q6(raw: bytes, at: int, out: bytes, to: int, r: int)
-  for b in 0..16
-    put_byte(out, to + b * 8 + r, get_byte(raw, at + 192 + b))
-  put_number(out, to + 128 + r * 4, get_number16(raw, at + 208))
+fn new_room(words: int) -> Eight
+  let e = Eight(sizes=filled(512, 0.0), least=filled(260, 0.0), steps=filled(32, 0.0), least_steps=filled(36, 0.0), taken=filled(8, 0.0), words=bytes(640))
+  if words > 1
+    e.whole = bytes(most_together * 2048)
+    e.mixed = bytes(most_together * 2048)
+    e.all_sizes = filled(most_together * 128, 0.0)
+    e.all_least = filled(most_together * 64, 0.0)
+  return e
 
 # Some rows for all words, as `dot_rows` in `cpu.na` does it.
-fn eights(work: Work, file: bytes, from: int, rows: int, groups: [Group], ready: bytes, out: [number])
+fn eights(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
   if work.format == Format.q5_0
     fives(work, file, from, rows, groups, out)
     return
   let words = work.words
   let count = (words + group_of_words - 1) // group_of_words
-  let pieces = work.columns // 256
-  let each = work.size // pieces
-  let most = most_together
-  if words == 1
-    most = most_alone
-  let e = Eight(whole=bytes(most * 2048), mixed=bytes(most * 2048), sizes=filled(most * 128, 0.0), least=filled(most * 64, 0.0), steps=filled(most * 8, 0.0), least_steps=filled(most * 8, 0.0))
+  let e = new_room(words)
   let all: [Sums] = []
   for group in 0..count
     push(all, Sums(sums=filled(32, 0.0), less=filled(32, 0.0)))
-  let alone = words == 1 and work.format == Format.q6_k
   let first = 0
   while first < rows
     let many = min(rows_together, rows - first)
@@ -108,97 +47,201 @@ fn eights(work: Work, file: bytes, from: int, rows: int, groups: [Group], ready:
       for i in 0..32
         s.sums[i] = 0.0
         s.less[i] = 0.0
-    let piece_of_ready = ((from - work.begin) // work.size + first) // rows_together * pieces
-    let done = 0
-    while done < pieces
-      let some = min(most, pieces - done)
-      read_sizes(work, ready, (piece_of_ready + done) * ready_piece, some, e)
-      let at = from + first * work.size + done * each
-      if work.format == Format.q6_k and not alone
-        eight_q6(file, at, work.size, many, some, e, groups, done, all)
-      else if many == rows_together
-        if alone
-          one_q6(file, at, work.size, some, e, groups[0], done, all[0])
-        else
-          eight_q4(file, at, work.size, words, some, e, groups, done, all)
-      else
-        # Fewer rows, so the last one is there again in a copy.
-        for r in 0..rows_together
-          for i in 0..some * each
-            put_byte(e.whole, r * some * each + i, get_byte(file, at + min(r, many - 1) * work.size + i))
-        if alone
-          one_q6(e.whole, 0, some * each, some, e, groups[0], done, all[0])
-        else
-          eight_q4(e.whole, 0, some * each, words, some, e, groups, done, all)
-      done += some
+    let at = from + first * work.size
+    if many == rows_together
+      all_columns(work, file, at, e, groups, all)
+    else
+      all_columns(work, with_eight_rows(work, file, at, many), 0, e, groups, all)
     for w in 0..words
       let s = all[w // group_of_words]
       for r in 0..many
-        let at = w % group_of_words * 8 + r
-        out[w * rows + first + r] = s.sums[at] - s.less[at]
+        let i = w % group_of_words * 8 + r
+        out[w * rows + first + r] = s.sums[i] - s.less[i]
     first += many
 
-fn read_sizes(work: Work, ready: bytes, at: int, some: int, e: Eight)
-  for s in 0..some
-    let from = at + s * ready_piece
-    for r in 0..8
-      e.steps[s * 8 + r] = get_number(ready, from + 128 + r * 4)
-    if work.format == Format.q6_k
-      for i in 0..128
-        e.sizes[s * 128 + i] = number(bit_xor(get_byte(ready, from + i), 128) - 128)
-    else
-      for i in 0..64
-        e.sizes[s * 64 + i] = number(get_byte(ready, from + i))
-      for i in 0..64
-        e.least[s * 64 + i] = number(get_byte(ready, from + 64 + i))
-      for r in 0..8
-        e.least_steps[s * 8 + r] = get_number(ready, from + 160 + r * 4)
-  # A single word multiplies with the steps while it uses the sizes. With more words, once here is faster.
-  if work.words > 1
-    for s in 0..some
-      if work.format == Format.q6_k
-        with_steps(e.sizes, s * 128, 16, e.steps, s * 8)
-      else
-        with_steps(e.sizes, s * 64, 8, e.steps, s * 8)
-        with_steps(e.least, s * 64, 8, e.least_steps, s * 8)
+# A copy of the last rows, where the very last one is there again until there are eight.
+fn with_eight_rows(work: Work, file: bytes, at: int, many: int) -> bytes
+  let size = work.size
+  let out = bytes(rows_together * size)
+  for r in 0..rows_together
+    for i in 0..size
+      put_byte(out, r * size + i, get_byte(file, at + min(r, many - 1) * size + i))
+  return out
 
-fn with_steps(sizes: [number], at: int, count: int, steps: [number], steps_at: int)
-  for i in 0..count
-    for r in 0..8
-      sizes[at + i * 8 + r] *= steps[steps_at + r]
-
-fn eight_q4(raw: bytes, at: int, wide: int, words: int, some: int, e: Eight, groups: [Group], done: int, all: [Sums])
-  if words == 1
-    let g = groups[0]
-    # The rows stay where they are, and only the sizes are in the room of `e`.
+# Adds what eight rows give for each word. A single word takes four of them from the first to the last column, and then the other four, because
+# the processor gets the next four rows from memory meanwhile.
+fn all_columns(work: Work, raw: bytes, at: int, e: Eight, groups: [Group], all: [Sums])
+  let wide = work.size
+  let pieces = work.columns // 256
+  let each = wide // pieces
+  if work.words == 1
     for half in 0..2
-      four_rows_q4_k(raw, at + half * 4 * wide, wide, e.sizes, half * 4, e.steps, half * 4, g.packed, g.scales, done * 8, some, all[0].sums, half * 4)
-    for s in 0..some
-      take_one(e.least, s * 64, e.least_steps, s * 8, g.lows, (done + s) * 8, all[0].less)
+      let done = 0
+      for i in 0..8
+        e.taken[i] = 0.0
+      while done < pieces
+        let some = min(most_alone, pieces - done)
+        one_word(work.format, raw, at + half * 4 * wide + done * each, wide, some, e, groups[0], done * 8, all[0].sums, half * 4)
+        done += some
+      for t in 0..4
+        all[0].less[half * 4 + t] = e.taken[t]
     return
+  let done = 0
+  while done < pieces
+    let some = min(most_together, pieces - done)
+    let here = at + done * each
+    read_sizes(work.format, raw, here, wide, 8, some, e)
+    if work.format == Format.q4_k
+      eight_q4(raw, here, wide, some, e, groups, done, all)
+    else
+      eight_q6(raw, here, wide, some, e, groups, done, all)
+    done += some
+
+fn one_word(format: Format, raw: bytes, at: int, wide: int, some: int, e: Eight, g: Group, first: int, sums: [number], to: int)
+  read_sizes(format, raw, at, wide, 4, some, e)
+  if format == Format.q4_k
+    four_rows_q4_k(raw, at, wide, e.sizes, e.steps, g.packed, g.scales, first, some, sums, to)
+    take_one(e.least, e.least_steps, g.lows, first, some, e.taken)
+  else
+    four_rows_q6_k(raw, at, wide, e.sizes, e.steps, g.packed, g.scales, g.halves, first, some, sums, to)
+
+# The sizes of four or eight rows with `some` times 256 weights, and their steps, at most 32 of them. First, words from the file are put side by
+# side: the first word of the rows, for each 256 weights, then the second word of all, and so on. Then each loop takes the same bits from 32 of
+# them, which is much faster than a loop for each row.
+fn read_sizes(format: Format, raw: bytes, at: int, wide: int, rows: int, some: int, e: Eight)
+  let words = e.words
+  for four in 0..rows // 4
+    for s in 0..some
+      let from = at + four * 4 * wide
+      let to = (s * rows + four * 4) * 4
+      if format == Format.q6_k
+        side_by_side(raw, from + s * 210 + 192, wide, words, to)
+        for r in 0..4
+          put_int32(words, to + 512 + r * 4, get_int16(raw, from + s * 210 + 208 + r * wide))
+      else
+        side_by_side(raw, from + s * 144, wide, words, to)
+  if format == Format.q6_k
+    steps_in(words, 512, e.steps)
+    sizes_q6(words, e.sizes)
+  else
+    steps_in(words, 0, e.steps)
+    steps_in(words, 2, e.least_steps)
+    sizes_q4(words, e.sizes)
+    least_q4(words, e.least)
+
+# Four words of four rows: the first word of each row, then 128 bytes further the second of each, and so on.
+fn side_by_side(raw: bytes, at: int, wide: int, words: bytes, to: int)
+  for k in 0..4
+    for r in 0..4
+      put_int32(words, to + k * 128 + r * 4, get_int32(raw, at + r * wide + k * 4))
+
+fn steps_in(words: bytes, at: int, steps: [number])
+  for i in 0..32
+    steps[i] = get_number16(words, at + i * 4)
+
+# 256 weights with 4 bits begin with two numbers with 16 bits: the step of the sizes and that of what is taken away. Then come eight of each with
+# 6 bits in 12 bytes: the low 6 bits of a byte are for the first four, and the other 2 bits belong to the last four, whose low 4 bits share the
+# last four bytes.
+fn sizes_q4(words: bytes, sizes: [number])
+  for i in 0..32
+    sizes[i] = number(bit_and(get_int32(words, 128 + i * 4), 63))
+  for i in 0..32
+    sizes[32 + i] = number(bit_and(shift_right(get_int32(words, 128 + i * 4), 8), 63))
+  for i in 0..32
+    sizes[64 + i] = number(bit_and(shift_right(get_int32(words, 128 + i * 4), 16), 63))
+  for i in 0..32
+    sizes[96 + i] = number(bit_and(shift_right(get_int32(words, 128 + i * 4), 24), 63))
+  for i in 0..32
+    sizes[128 + i] = number(bit_or(bit_and(get_int32(words, 384 + i * 4), 15), bit_and(shift_right(get_int32(words, 128 + i * 4), 2), 48)))
+  for i in 0..32
+    sizes[160 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 8), 15), bit_and(shift_right(get_int32(words, 128 + i * 4), 10), 48)))
+  for i in 0..32
+    sizes[192 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 16), 15), bit_and(shift_right(get_int32(words, 128 + i * 4), 18), 48)))
+  for i in 0..32
+    sizes[224 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 24), 15), bit_and(shift_right(get_int32(words, 128 + i * 4), 26), 48)))
+
+fn least_q4(words: bytes, least: [number])
+  for i in 0..32
+    least[i] = number(bit_and(get_int32(words, 256 + i * 4), 63))
+  for i in 0..32
+    least[32 + i] = number(bit_and(shift_right(get_int32(words, 256 + i * 4), 8), 63))
+  for i in 0..32
+    least[64 + i] = number(bit_and(shift_right(get_int32(words, 256 + i * 4), 16), 63))
+  for i in 0..32
+    least[96 + i] = number(bit_and(shift_right(get_int32(words, 256 + i * 4), 24), 63))
+  for i in 0..32
+    least[128 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 4), 15), bit_and(shift_right(get_int32(words, 256 + i * 4), 2), 48)))
+  for i in 0..32
+    least[160 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 12), 15), bit_and(shift_right(get_int32(words, 256 + i * 4), 10), 48)))
+  for i in 0..32
+    least[192 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 20), 15), bit_and(shift_right(get_int32(words, 256 + i * 4), 18), 48)))
+  for i in 0..32
+    least[224 + i] = number(bit_or(bit_and(shift_right(get_int32(words, 384 + i * 4), 28), 15), bit_and(shift_right(get_int32(words, 256 + i * 4), 26), 48)))
+
+# 256 weights with 6 bits have the low 4 bits of all, then the high 2 bits, then 16 sizes with 8 bits and their step.
+fn sizes_q6(words: bytes, sizes: [number])
+  for i in 0..32
+    sizes[i] = number(bit_xor(bit_and(get_int32(words, i * 4), 255), 128) - 128)
+  for i in 0..32
+    sizes[32 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, i * 4), 8), 255), 128) - 128)
+  for i in 0..32
+    sizes[64 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, i * 4), 16), 255), 128) - 128)
+  for i in 0..32
+    sizes[96 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, i * 4), 24), 255), 128) - 128)
+  for i in 0..32
+    sizes[128 + i] = number(bit_xor(bit_and(get_int32(words, 128 + i * 4), 255), 128) - 128)
+  for i in 0..32
+    sizes[160 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 128 + i * 4), 8), 255), 128) - 128)
+  for i in 0..32
+    sizes[192 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 128 + i * 4), 16), 255), 128) - 128)
+  for i in 0..32
+    sizes[224 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 128 + i * 4), 24), 255), 128) - 128)
+  for i in 0..32
+    sizes[256 + i] = number(bit_xor(bit_and(get_int32(words, 256 + i * 4), 255), 128) - 128)
+  for i in 0..32
+    sizes[288 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 256 + i * 4), 8), 255), 128) - 128)
+  for i in 0..32
+    sizes[320 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 256 + i * 4), 16), 255), 128) - 128)
+  for i in 0..32
+    sizes[352 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 256 + i * 4), 24), 255), 128) - 128)
+  for i in 0..32
+    sizes[384 + i] = number(bit_xor(bit_and(get_int32(words, 384 + i * 4), 255), 128) - 128)
+  for i in 0..32
+    sizes[416 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 384 + i * 4), 8), 255), 128) - 128)
+  for i in 0..32
+    sizes[448 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 384 + i * 4), 16), 255), 128) - 128)
+  for i in 0..32
+    sizes[480 + i] = number(bit_xor(bit_and(shift_right(get_int32(words, 384 + i * 4), 24), 255), 128) - 128)
+
+# With more than one word, multiplying the sizes with their steps once is faster. Here each 256 weights have all their sizes together.
+fn with_steps(sizes: [number], count: int, steps: [number], some: int, out: [number])
+  for s in 0..some
+    for i in 0..count
+      for r in 0..8
+        out[(s * count + i) * 8 + r] = sizes[i * 32 + s * 8 + r] * steps[s * 8 + r]
+
+fn eight_q4(raw: bytes, at: int, wide: int, some: int, e: Eight, groups: [Group], done: int, all: [Sums])
+  with_steps(e.sizes, 8, e.steps, some, e.all_sizes)
+  with_steps(e.least, 8, e.least_steps, some, e.all_least)
   mix_q4_k(raw, at, wide, some, e.mixed)
   for group in 0..length(all)
     let g = groups[group]
-    four_q4_k(e.mixed, e.sizes, g.packed, g.scales, done * 32, some * 4, all[group].sums)
-    take_four(e.least, g.lows, done * 32, some * 8, all[group].less)
+    four_q4_k(e.mixed, e.all_sizes, g.packed, g.scales, done * 32, some * 4, all[group].sums)
+    take_four(e.all_least, g.lows, done * 32, some * 8, all[group].less)
 
-# A single word uses the weights with 6 bits as they are in the file, where unpacking them first takes longer than using them.
-fn one_q6(raw: bytes, at: int, wide: int, some: int, e: Eight, g: Group, done: int, all: Sums)
-  for half in 0..2
-    four_rows_q6_k(raw, at + half * 4 * wide, wide, e.sizes, half * 4, e.steps, half * 4, g.packed, g.scales, g.halves, done * 8, some, all.sums, half * 4)
-
-fn eight_q6(raw: bytes, at: int, wide: int, many: int, some: int, e: Eight, groups: [Group], done: int, all: [Sums])
-  read_q6(raw, at, wide, many, some, e.whole)
+fn eight_q6(raw: bytes, at: int, wide: int, some: int, e: Eight, groups: [Group], done: int, all: [Sums])
+  with_steps(e.sizes, 16, e.steps, some, e.all_sizes)
+  read_q6(raw, at, wide, some, e.whole)
   mix_whole(e.whole, some, e.mixed)
   for group in 0..length(all)
     let g = groups[group]
-    four_q6_k(e.mixed, e.sizes, g.packed, g.scales, g.halves, done * 32, some * 8, all[group].sums)
+    four_q6_k(e.mixed, e.all_sizes, g.packed, g.scales, g.halves, done * 32, some * 8, all[group].sums)
 
 # Each row with 6 bits becomes whole numbers with 8 bits.
-fn read_q6(raw: bytes, from: int, wide: int, many: int, some: int, whole: bytes)
+fn read_q6(raw: bytes, from: int, wide: int, some: int, whole: bytes)
   for r in 0..rows_together
     for s in 0..some
-      let at = from + min(r, many - 1) * wide + s * 210
+      let at = from + r * wide + s * 210
       let to = (r * some + s) * 256
       for half in 0..2
         six_bits(raw, at + half * 64, at + 128 + half * 32, whole, to + half * 128)
@@ -214,34 +257,20 @@ fn six_bits(raw: bytes, low: int, high: int, out: bytes, to: int)
   for i in 0..32
     put_byte(out, to + 96 + i, bit_or(shift_right(get_byte(raw, low + 32 + i), 4), shift_right(bit_and(get_byte(raw, high + i), 192), 2)))
 
-# Four weights of each row take turns. All is written out, because a loop takes longer.
+# Four weights of each row take turns.
 fn mix_whole(whole: bytes, some: int, mix: bytes)
-  for j in 0..8
-    for b in 0..some * 8
-      let at = (j * some * 8 + b) * 32
-      let to = b * 256 + j * 4
-      put_int32(mix, to, get_int32(whole, at))
-      put_int32(mix, to + 32, get_int32(whole, at + 4))
-      put_int32(mix, to + 64, get_int32(whole, at + 8))
-      put_int32(mix, to + 96, get_int32(whole, at + 12))
-      put_int32(mix, to + 128, get_int32(whole, at + 16))
-      put_int32(mix, to + 160, get_int32(whole, at + 20))
-      put_int32(mix, to + 192, get_int32(whole, at + 24))
-      put_int32(mix, to + 224, get_int32(whole, at + 28))
+  for b in 0..some * 8
+    mix_eight(whole, b * 32, some * 256, mix, b * 256)
 
 fn mix_q4_k(raw: bytes, from: int, wide: int, some: int, mix: bytes)
-  for j in 0..8
-    for b in 0..some * 4
-      let at = from + j * wide + b // 4 * 144 + 16 + b % 4 * 32
-      let to = b * 256 + j * 4
-      put_int32(mix, to, get_int32(raw, at))
-      put_int32(mix, to + 32, get_int32(raw, at + 4))
-      put_int32(mix, to + 64, get_int32(raw, at + 8))
-      put_int32(mix, to + 96, get_int32(raw, at + 12))
-      put_int32(mix, to + 128, get_int32(raw, at + 16))
-      put_int32(mix, to + 160, get_int32(raw, at + 20))
-      put_int32(mix, to + 192, get_int32(raw, at + 24))
-      put_int32(mix, to + 224, get_int32(raw, at + 28))
+  for s in 0..some
+    for b in 0..4
+      mix_eight(raw, from + s * 144 + 16 + b * 32, wide, mix, s * 1024 + b * 256)
+
+fn mix_eight(raw: bytes, at: int, wide: int, mix: bytes, to: int)
+  for k in 0..8
+    for r in 0..8
+      put_int32(mix, to + k * 32 + r * 4, get_int32(raw, at + r * wide + k * 4))
 
 # The loops below are written for the processor, as those in `cpu.na`, and `noira check main.na --speed neural` must not list them.
 #
@@ -284,7 +313,7 @@ fn four_q6_k(rows: bytes, sizes: [number], packed: bytes, scales: [number], halv
         sums[t * 8 + j] = multiply_add(sizes[b * 16 + 8 + j] * by, number(high) - halves[packed_at * 2 + b * 8 + t * 2 + 1], sums[t * 8 + j])
 
 # Four rows with one word. They are `wide` bytes apart, and have `count` times 256 weights.
-fn four_rows_q4_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: int, steps: [number], steps_at: int, packed: bytes, scales: [number], first: int, count: int, sums: [number], to: int)
+fn four_rows_q4_k(raw: bytes, from: int, wide: int, sizes: [number], steps: [number], packed: bytes, scales: [number], first: int, count: int, sums: [number], to: int)
   let packed_at = first * 32
   for s in 0..count
     for b in 0..4
@@ -298,11 +327,11 @@ fn four_rows_q4_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: i
           low += bit_and(get_byte(raw, row + i), 15) * (bit_xor(get_byte(packed, p + i), 128) - 128)
         for i in 0..32
           high += shift_right(get_byte(raw, row + i), 4) * (bit_xor(get_byte(packed, p + 32 + i), 128) - 128)
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 64 + b * 16 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + b * 2], number(low), sums[to + t])
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 64 + b * 16 + 8 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + b * 2 + 1], number(high), sums[to + t])
+        sums[to + t] = multiply_add(sizes[b * 64 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + b * 2], number(low), sums[to + t])
+        sums[to + t] = multiply_add(sizes[b * 64 + 32 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + b * 2 + 1], number(high), sums[to + t])
 
 # The same with 6 bits. Of 128 weights, each byte of the 32 with the high bits has those of four weights, which are 32 apart.
-fn four_rows_q6_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: int, steps: [number], steps_at: int, packed: bytes, scales: [number], halves: [number], first: int, count: int, sums: [number], to: int)
+fn four_rows_q6_k(raw: bytes, from: int, wide: int, sizes: [number], steps: [number], packed: bytes, scales: [number], halves: [number], first: int, count: int, sums: [number], to: int)
   let packed_at = first * 32
   for s in 0..count
     for half in 0..2
@@ -316,8 +345,8 @@ fn four_rows_q6_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: i
           a += bit_or(bit_and(get_byte(raw, low + i), 15), shift_left(bit_and(get_byte(raw, high + i), 3), 4)) * (bit_xor(get_byte(packed, p + i), 128) - 128)
         for i in 0..16
           b += bit_or(bit_and(get_byte(raw, low + 16 + i), 15), shift_left(bit_and(get_byte(raw, high + 16 + i), 3), 4)) * (bit_xor(get_byte(packed, p + 16 + i), 128) - 128)
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4], number(a) - halves[first * 2 + s * 16 + half * 8], sums[to + t])
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 8 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4], number(b) - halves[first * 2 + s * 16 + half * 8 + 1], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4], number(a) - halves[first * 2 + s * 16 + half * 8], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 32 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4], number(b) - halves[first * 2 + s * 16 + half * 8 + 1], sums[to + t])
       for t in 0..4
         let low = from + s * 210 + t * wide + half * 64
         let high = from + s * 210 + t * wide + 128 + half * 32
@@ -327,8 +356,8 @@ fn four_rows_q6_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: i
           a += bit_or(bit_and(get_byte(raw, low + 32 + i), 15), shift_left(bit_and(get_byte(raw, high + i), 12), 2)) * (bit_xor(get_byte(packed, p + 32 + i), 128) - 128)
         for i in 0..16
           b += bit_or(bit_and(get_byte(raw, low + 48 + i), 15), shift_left(bit_and(get_byte(raw, high + 16 + i), 12), 2)) * (bit_xor(get_byte(packed, p + 48 + i), 128) - 128)
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 16 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4 + 1], number(a) - halves[first * 2 + s * 16 + half * 8 + 2], sums[to + t])
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 24 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4 + 1], number(b) - halves[first * 2 + s * 16 + half * 8 + 3], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 64 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4 + 1], number(a) - halves[first * 2 + s * 16 + half * 8 + 2], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 96 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4 + 1], number(b) - halves[first * 2 + s * 16 + half * 8 + 3], sums[to + t])
       for t in 0..4
         let low = from + s * 210 + t * wide + half * 64
         let high = from + s * 210 + t * wide + 128 + half * 32
@@ -338,8 +367,8 @@ fn four_rows_q6_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: i
           a += bit_or(shift_right(get_byte(raw, low + i), 4), bit_and(get_byte(raw, high + i), 48)) * (bit_xor(get_byte(packed, p + 64 + i), 128) - 128)
         for i in 0..16
           b += bit_or(shift_right(get_byte(raw, low + 16 + i), 4), bit_and(get_byte(raw, high + 16 + i), 48)) * (bit_xor(get_byte(packed, p + 80 + i), 128) - 128)
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 32 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4 + 2], number(a) - halves[first * 2 + s * 16 + half * 8 + 4], sums[to + t])
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 40 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4 + 2], number(b) - halves[first * 2 + s * 16 + half * 8 + 5], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 128 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4 + 2], number(a) - halves[first * 2 + s * 16 + half * 8 + 4], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 160 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4 + 2], number(b) - halves[first * 2 + s * 16 + half * 8 + 5], sums[to + t])
       for t in 0..4
         let low = from + s * 210 + t * wide + half * 64
         let high = from + s * 210 + t * wide + 128 + half * 32
@@ -349,15 +378,17 @@ fn four_rows_q6_k(raw: bytes, from: int, wide: int, sizes: [number], sizes_at: i
           a += bit_or(shift_right(get_byte(raw, low + 32 + i), 4), shift_right(bit_and(get_byte(raw, high + i), 192), 2)) * (bit_xor(get_byte(packed, p + 96 + i), 128) - 128)
         for i in 0..16
           b += bit_or(shift_right(get_byte(raw, low + 48 + i), 4), shift_right(bit_and(get_byte(raw, high + 16 + i), 192), 2)) * (bit_xor(get_byte(packed, p + 112 + i), 128) - 128)
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 48 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4 + 3], number(a) - halves[first * 2 + s * 16 + half * 8 + 6], sums[to + t])
-        sums[to + t] = multiply_add(sizes[sizes_at + s * 128 + half * 64 + 56 + t] * steps[steps_at + s * 8 + t] * scales[first + s * 8 + half * 4 + 3], number(b) - halves[first * 2 + s * 16 + half * 8 + 7], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 192 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4 + 3], number(a) - halves[first * 2 + s * 16 + half * 8 + 6], sums[to + t])
+        sums[to + t] = multiply_add(sizes[half * 256 + 224 + s * 4 + t] * steps[s * 4 + t] * scales[first + s * 8 + half * 4 + 3], number(b) - halves[first * 2 + s * 16 + half * 8 + 7], sums[to + t])
 
-# What is taken away from eight rows, for one word and for four. `lows` has the sum of each 32 numbers of a word.
-fn take_one(least: [number], at: int, steps: [number], steps_at: int, lows: [number], from: int, sums: [number])
-  for b in 0..8
-    let by = lows[from + b]
-    for j in 0..8
-      sums[j] = multiply_add(by, least[at + b * 8 + j] * steps[steps_at + j], sums[j])
+# What is taken away from four rows with one word, and from eight with four. `lows` has the sum of each 32 numbers of a word. The first loop
+# also works out four sums that nobody uses, because the processor is faster with eight than with four.
+fn take_one(least: [number], steps: [number], lows: [number], first: int, count: int, sums: [number])
+  for s in 0..count
+    for b in 0..8
+      let by = lows[first + s * 8 + b]
+      for t in 0..8
+        sums[t] = multiply_add(by, least[b * 32 + s * 4 + t] * steps[s * 4 + t], sums[t])
 
 fn take_four(least: [number], lows: [number], from: int, count: int, sums: [number])
   for b in 0..count
@@ -377,7 +408,7 @@ fn fives(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [n
     let many = min(rows_together, rows - first)
     for r in 0..many
       five_bits(file, from + (first + r) * work.size, blocks, raw, r * as_q8.size)
-    let mine = dot_rows(as_q8, raw, 0, many, many, [], groups, raw)
+    let mine = dot_rows(as_q8, raw, 0, many, many, [], groups)
     for w in 0..work.words
       for r in 0..many
         out[w * rows + first + r] = mine[w * many + r]

@@ -11,9 +11,8 @@ use cpu
 
 enum Format f32 f16 q8_0 q5_0 q4_0 q6_k q4_k
 
-# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file. `ready` is empty until
-# `eights.na` needs it.
-record Table name="" format=Format.f32 columns=0 rows=0 row_bytes=0 at=0 ready:bytes
+# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file.
+record Table name="" format=Format.f32 columns=0 rows=0 row_bytes=0 at=0
 
 # The number that GGUF has for a format.
 fn format_of(kind: int) -> Format or mistake
@@ -106,22 +105,21 @@ fn unpack(format: Format, raw: bytes, at: int, count: int, out: [number])
       let whole = bytes(2048)
       for b in 0..count // 256
         let from = at + b * 210
-        read_q6(raw, from, 0, 1, 1, whole)
+        read_q6(raw, from, 0, 1, whole)
         for i in 0..256
           let size = number(bit_xor(get_byte(raw, from + 192 + i // 16), 128) - 128)
           out[b * 256 + i] = get_number16(raw, from + 208) * size * number(get_byte(whole, i) - 32)
     Format.q4_k
-      let ready = bytes(ready_piece)
+      let e = new_room(1)
       for b in 0..count // 256
         let from = at + b * 144
-        ready_q4(raw, from, ready, 0, 0)
+        read_sizes(Format.q4_k, raw, from, 0, 4, 1, e)
         for i in 0..256
           let two = get_byte(raw, from + 16 + i // 64 * 32 + i % 32)
           if i // 32 % 2 == 1
             two = shift_right(two, 4)
-          let size = number(get_byte(ready, i // 32 * 8))
-          let least = number(get_byte(ready, 64 + i // 32 * 8))
-          out[b * 256 + i] = get_number16(raw, from) * size * number(bit_and(two, 15)) - get_number16(raw, from + 2) * least
+          let at_size = i // 32 * 32
+          out[b * 256 + i] = e.steps[0] * e.sizes[at_size] * number(bit_and(two, 15)) - e.least_steps[0] * e.least[at_size]
 
 fn half(bits: int) -> number
   let raw = bytes(2)

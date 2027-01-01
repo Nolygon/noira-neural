@@ -54,9 +54,7 @@ fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number
   expect(words > 0 and words <= most_words)
   expect(length(x) >= t.columns * whole)
   expect(length(out) >= t.rows * words)
-  prepare(file, t)
-  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=whole, begin=t.at)
-  let ready = t.ready
+  let work = Work(format=t.format, columns=t.columns, size=t.row_bytes, words=whole)
   let from = t.at
   let rows = t.rows
   let groups = c.groups
@@ -68,7 +66,7 @@ fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number
   let sums = c.sums
   for part in 0..parts at once
     let first = part * many
-    let mine = dot_rows(work, file, from + first * work.size, min(many, rows - first), many, x, groups, ready)
+    let mine = dot_rows(work, file, from + first * work.size, min(many, rows - first), many, x, groups)
     for i in 0..width
       sums[part * width + i] = mine[i]
   for w in 0..words at once
@@ -82,8 +80,7 @@ fn multiply(c: Cpu, file: bytes, t: Table, x: [number], words: int, out: [number
     for r in 0..rows
       out[w * rows + r] = mine[r]
 
-# `begin` is where the table begins.
-record Work format=Format.f32 columns=0 size=0 words=0 begin=0
+record Work format=Format.f32 columns=0 size=0 words=0
 
 fn is_packed(format: Format) -> bool
   return format != Format.f32 and format != Format.f16
@@ -99,7 +96,7 @@ fn rows_in_piece(rows: int, format: Format) -> int
 
 # Some rows that follow each other, for all words: item `w * rows + r` is what row `r` gives for word `w`. The
 # last piece of a table can have fewer rows than there is `room` for.
-fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number], groups: [Group], ready: bytes) -> [number]
+fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number], groups: [Group]) -> [number]
   let out = filled(room * work.words, 0.0)
   match work.format
     Format.f32
@@ -120,7 +117,7 @@ fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number
         else
           many_words_packed(work, file, from, rows, groups, out)
     Format.q5_0, Format.q4_k, Format.q6_k
-      eights(work, file, from, rows, groups, ready, out)
+      eights(work, file, from, rows, groups, out)
   return out
 
 # Four rows together, and then those that are left.
@@ -292,12 +289,8 @@ fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out:
   expect(length(x) >= gate.columns and gate.columns == up.columns)
   expect(length(out) >= gate.rows and gate.rows == up.rows)
   let groups = c.groups
-  prepare(file, gate)
-  prepare(file, up)
-  let work = Work(format=gate.format, columns=gate.columns, size=gate.row_bytes, words=1, begin=gate.at)
-  let up_work = Work(format=up.format, columns=up.columns, size=up.row_bytes, words=1, begin=up.at)
-  let ready = gate.ready
-  let up_ready = up.ready
+  let work = Work(format=gate.format, columns=gate.columns, size=gate.row_bytes, words=1)
+  let up_work = Work(format=up.format, columns=up.columns, size=up.row_bytes, words=1)
   let from = gate.at
   let up_from = up.at
   let rows = gate.rows
@@ -309,8 +302,8 @@ fn multiply_gated(c: Cpu, file: bytes, gate: Table, up: Table, x: [number], out:
   for part in 0..parts at once
     let first = part * many
     let count = min(many, rows - first)
-    let g = dot_rows(work, file, from + first * work.size, count, many, x, groups, ready)
-    let u = dot_rows(up_work, file, up_from + first * up_work.size, count, many, x, groups, up_ready)
+    let g = dot_rows(work, file, from + first * work.size, count, many, x, groups)
+    let u = dot_rows(up_work, file, up_from + first * up_work.size, count, many, x, groups)
     let both = gated(g, u, many)
     for i in 0..many
       sums[part * many + i] = both[i]

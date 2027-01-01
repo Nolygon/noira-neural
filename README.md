@@ -2,7 +2,7 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 350 KB and needs nothing else.
 
-**Status:** the first version. It works and is checked against llama.cpp. With `Q8_0` and `Q4_0` it is faster than llama.cpp built for AVX2. With `Q4_K_M` it writes about as fast, and reads questions about 10% more slowly. With 16 bits it reads them much more slowly. Names can still change.
+**Status:** the first version. It works and is checked against llama.cpp. With `Q8_0` and `Q4_0` it is faster than llama.cpp built for AVX2. With `Q4_K_M` it is up to a tenth slower. With 16 bits it reads questions much more slowly. Names can still change.
 
 ## Try it
 
@@ -72,7 +72,7 @@ Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has no
 | Qwen2.5 0.5B, 4 bits | 31 / 24 | 96 / 54 | 177 / 104 | 565 / 387 | 441 / 696 |
 | Qwen2.5 0.5B, 16 bits | 13 / 14 | 44 / 38 | 63 / 95 | 231 / 368 | 1,059 / 1,302 |
 | Granite 4.0 H 350M, 8 bits | 32 / 24 | 90 / 64 | 150 / 120 | 536 / 454 | 423 / 441 |
-| Qwen2.5 1.5B, Q4_K_M | 9.6 / 10.2 | 27 / 28 | 33 / 37 | 118 / 135 | 1,286 / 1,789 |
+| Qwen2.5 1.5B, Q4_K_M | 9.6 / 9.9 | 26 / 28 | 36 / 37 | 118 / 129 | 1,285 / 1,789 |
 
 Other programs on the same computer change these numbers by up to a tenth, most of all with 4 cores.
 

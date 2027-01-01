@@ -127,6 +127,8 @@ fn add_table(m: Model, g: Gguf, name: text, columns: int, rows: int) -> int or m
   push(m.tables, copy(t))
   if is_packed(t.format)
     m.packs = true
+  if t.format == Format.q4_k or t.format == Format.q6_k
+    m.parts = true
   if t.format == Format.f16
     m.mixes = true
   return length(m.tables) - 1
@@ -144,7 +146,7 @@ fn rows_of(m: Model, g: Gguf, name: text, columns: int, rows: int) -> [number] o
   let t = try add_table(m, g, name, columns, rows)
   let out: [number] = []
   let row = filled(columns, 0.0)
-  let c = new_cpu(false, false)
+  let c = new_cpu(false, false, false)
   for r in 0..rows
     read_row(c, g.file, m.tables[t], r, row)
     push_all(out, row)
@@ -154,7 +156,7 @@ fn rows_of(m: Model, g: Gguf, name: text, columns: int, rows: int) -> [number] o
 fn new_talk_of(m: Model, room: int) -> Talk
   let less = m.each * m.shared
   let many = m.width * most_words
-  let s = Talk(room=room, cpu=new_cpu(m.packs, m.mixes), scores=filled(m.words, 0.0), word=filled(many, 0.0), normed=filled(many, 0.0), seen=filled(many, 0.0), query=filled(many, 0.0), key=filled(less * most_words, 0.0), value=filled(less * most_words, 0.0), gated=filled(m.inner * most_words, 0.0), upped=filled(m.inner * most_words, 0.0), row=filled(m.width, 0.0), cos=filled(m.each // 2 * most_words, 0.0), sin=filled(m.each // 2 * most_words, 0.0))
+  let s = Talk(room=room, cpu=new_cpu(m.packs, m.parts, m.mixes), scores=filled(m.words, 0.0), word=filled(many, 0.0), normed=filled(many, 0.0), seen=filled(many, 0.0), query=filled(many, 0.0), key=filled(less * most_words, 0.0), value=filled(less * most_words, 0.0), gated=filled(m.inner * most_words, 0.0), upped=filled(m.inner * most_words, 0.0), row=filled(m.width, 0.0), cos=filled(m.each // 2 * most_words, 0.0), sin=filled(m.each // 2 * most_words, 0.0))
   let most = 0
   for layer in m.layers
     let f = layer.flow

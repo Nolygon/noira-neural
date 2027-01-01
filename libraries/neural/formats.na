@@ -110,7 +110,7 @@ fn unpack(format: Format, raw: bytes, at: int, count: int, out: [number])
           let size = number(bit_xor(get_byte(raw, from + 192 + i // 16), 128) - 128)
           out[b * 256 + i] = get_number16(raw, from + 208) * size * number(get_byte(whole, i) - 32)
     Format.q4_k
-      let e = new_room(1)
+      let e = new_room(4)
       for b in 0..count // 256
         let from = at + b * 144
         read_sizes(Format.q4_k, raw, from, 0, 4, 1, e)
@@ -165,7 +165,7 @@ fn test_unpack_and_multiply()
     let table = Table(format=format, columns=256, rows=rows, row_bytes=size)
     let row = filled(256, 0.0)
     for words in [1, 16]
-      let c = new_cpu(true, false)
+      let c = new_cpu(true, format == Format.q4_k or format == Format.q6_k, false)
       let x = filled(256 * words, 0.0)
       for w in 0..words
         x[w * 256 + w * 17 % 256] = 1.0

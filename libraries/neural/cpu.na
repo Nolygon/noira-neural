@@ -26,13 +26,13 @@ const piece = 16384
 record Kept numbers:[number]
 
 # What `pack` makes of the numbers of one word, or of some that are multiplied together. Weights with 8 or 4 bits need whole numbers in
-# `packed`, with a scale for each block, 8 times its sum in `less`, and the sum times the scale in `lows`. `halves` has 32 times the sum of each 16
-# numbers, because weights with 6 bits are 32 too large in the file. Weights with 16 bits need `mixed`, where the words take turns.
-record Group packed:bytes scales:[number] less:[number] lows:[number] halves:[number] mixed:[number]
+# `packed`, with a scale for each block, and 8 times its sum in `less`. Weights with 16 bits need `mixed`, where the words take turns. The
+# rest is for the formats with 256 weights together, and `eights.na` explains it.
+record Group packed:bytes scales:[number] less:[number] mixed:[number] steps:[number] ratios:bytes twice:bytes lows:bytes halves:bytes low_numbers:[number] half_numbers:[number]
 
-# Room to work in. `packs` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word, and gets
+# Room to work in. `packs`, `parts` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word, and gets
 # longer when a table needs it.
-record Cpu packs=false mixes=false groups:[Group] sums:[number]
+record Cpu packs=false parts=false mixes=false groups:[Group] sums:[number]
 
 # How many words the math works on for so many: one alone, or full groups.
 fn whole_groups(words: int) -> int
@@ -40,8 +40,8 @@ fn whole_groups(words: int) -> int
     return 1
   return (words + group_of_words - 1) // group_of_words * group_of_words
 
-fn new_cpu(packs: bool, mixes: bool) -> Cpu
-  let c = Cpu(packs=packs, mixes=mixes)
+fn new_cpu(packs: bool, parts: bool, mixes: bool) -> Cpu
+  let c = Cpu(packs=packs, parts=parts, mixes=mixes)
   for i in 0..most_words // group_of_words
     push(c.groups, Group())
   return c
@@ -342,13 +342,14 @@ fn pack(c: Cpu, x: [number], columns: int, words: int)
   let packs = c.packs
   if words == 1
     if packs
-      groups[0] = pack_group(x, 0, columns, 1, true, false)
+      groups[0] = pack_group(x, 0, columns, 1, true, c.parts, false)
     return
   let mixes = c.mixes
+  let parts = c.parts
   for g in 0..whole_groups(words) // group_of_words at once
-    groups[g] = pack_group(x, g * group_of_words * columns, columns, group_of_words, packs, mixes)
+    groups[g] = pack_group(x, g * group_of_words * columns, columns, group_of_words, packs, parts, mixes)
 
-fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes: bool) -> Group
+fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, parts: bool, mixes: bool) -> Group
   let g = Group()
   if mixes
     g.mixed = filled(columns // 8 * words * 8, 0.0)
@@ -363,18 +364,22 @@ fn pack_group(x: [number], at: int, columns: int, words: int, packs: bool, mixes
     g.packed = bytes(blocks * words * 32)
     g.scales = filled(blocks * words, 0.0)
     g.less = filled(blocks * words, 0.0)
-    g.lows = filled(blocks * words, 0.0)
-    g.halves = filled(blocks * words * 2, 0.0)
+    if parts and columns % 256 == 0
+      pack_parts(g, x, at, columns // 256, words)
+      return g
     for w in 0..words
       for b in 0..blocks
-        pack_block(g, x, at + w * columns + b * 32, b * words + w)
+        pack_block(g, x, at + w * columns + b * 32, b * words + w, largest_of(x, at + w * columns + b * 32, 1) / 127.0)
+        g.scales[b * words + w] = with_16_bits(g.scales[b * words + w])
   return g
 
-fn pack_block(g: Group, x: [number], at: int, to: int)
+fn largest_of(x: [number], at: int, blocks: int) -> number
   let most = 0.0
-  for i in 0..32
+  for i in 0..blocks * 32
     most = max(most, abs(x[at + i]))
-  let scale = most / 127.0
+  return most
+
+fn pack_block(g: Group, x: [number], at: int, to: int, scale: number)
   let by = 0.0
   if scale > 0.0
     by = 1.0 / scale
@@ -389,11 +394,8 @@ fn pack_block(g: Group, x: [number], at: int, to: int)
     low += bit_xor(get_byte(packed, first + i), 128) - 128
   for i in 0..16
     high += bit_xor(get_byte(packed, first + 16 + i), 128) - 128
-  g.scales[to] = with_16_bits(scale)
+  g.scales[to] = scale
   g.less[to] = number((low + high) * 8)
-  g.lows[to] = g.scales[to] * number(low + high)
-  g.halves[to * 2] = number(low * 32)
-  g.halves[to * 2 + 1] = number(high * 32)
 
 # The loops below are written for the processor: Noira works on all products of a block together. A row has one sum, and adds the whole block to
 # it each time, so a word gets the same bits alone and with others. `noira check main.na --speed neural` says when a change makes one slow.

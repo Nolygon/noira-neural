@@ -78,7 +78,7 @@ fn test_same_bits()
       put_number(block, 0, score)
       sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
     push(sums, sum)
-  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 607639500])
+  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 959023480])
 
 # A token gets the same bits with others as alone, so an answer doesn't depend on how a question was split.
 fn test_together()

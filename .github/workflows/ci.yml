@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  # Noira 0.3.219, which has no release yet, so the last release builds it first.
-  NOIRA_COMMIT: 2b756a010e1c4a0a1388b305d8ecc0569ed5c28147c57f3949ab56601dd405c5
+  # Noira 0.3.221, which has no release yet, so the last release builds it first.
+  NOIRA_COMMIT: f90496d5fb667f051cdee8398b434fee95574f827251a2a12d221b3648da7e9e
 
 defaults:
   run:
@@ -46,7 +46,7 @@ jobs:
           token: ${{ secrets.NOLYGON_READ }}
           persist-credentials: false
           path: build/source
-      - name: Build Noira 0.3.219
+      - name: Build Noira 0.3.221
         env:
           GH_TOKEN: ${{ secrets.NOLYGON_READ }}
         run: |

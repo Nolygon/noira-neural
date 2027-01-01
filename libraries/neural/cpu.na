@@ -28,7 +28,7 @@ record Kept numbers:[number]
 # What `pack` makes of the numbers of one word, or of some that are multiplied together. Weights with 8 or 4 bits need whole numbers in
 # `packed`, with a scale for each block, and 8 times its sum in `less`. Weights with 16 bits need `mixed`, where the words take turns. The
 # rest is for the formats with 256 weights together, and `eights.na` explains it.
-record Group packed:bytes scales:[number] less:[number] mixed:[number] steps:[number] ratios:bytes twice:bytes lows:bytes halves:bytes low_numbers:[number] half_numbers:[number]
+record Group packed:bytes scales:[number] less:[number] mixed:[number] steps:[number] ratios:bytes twice:bytes lows:bytes halves:bytes
 
 # Room to work in. `packs`, `parts` and `mixes` say what the formats of a model need in each `Group`. `sums` is what each row gives for each word, and gets
 # longer when a table needs it.

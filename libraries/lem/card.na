@@ -32,7 +32,8 @@ library
   fn vk_use_sets(where: int, commands: int, kind: int32, layout: int, first: int32, count: int32, sets: bytes, more: int32, no: int) = where
   fn vk_start(where: int, commands: int, x: int32, y: int32, z: int32) = where
   fn vk_copy(where: int, commands: int, from: int, to: int, count: int32, parts: bytes) = where
-  fn vk_barrier(where: int, commands: int, before: int32, after: int32, how: int32, count: int32, all: bytes, buffers: int32, no: int, pictures: int32, no_more: int) = where
+  # Only the low 32 bits of `pictures` count. As an `int32`, Noira could not pass it on Macs yet.
+  fn vk_barrier(where: int, commands: int, before: int32, after: int32, how: int32, count: int32, all: bytes, buffers: int32, no: int, pictures: int, no_more: int) = where
   fn vk_end(where: int, commands: int) -> int32 = where
   fn vk_submit(where: int, queue: int, count: int32, info: bytes, fence: int) -> int32 = where
   fn vk_wait(where: int, queue: int) -> int32 = where

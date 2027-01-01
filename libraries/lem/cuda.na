@@ -259,6 +259,9 @@ fn goes_to_cublas(c: Card, j: Job) -> bool
 # Multiplies with cuBLAS. It lays columns side by side where LEM has rows, so the two tables change places, and a table counts as turned when it is for
 # LEM too. Says whether it worked.
 fn run_cublas(c: Card, j: Job) -> bool
+  # There is no CUDA for Macs.
+  if platform() == "mac"
+    return false
   let u = c.cuda
   if not u
     return false

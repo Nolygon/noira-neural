@@ -97,19 +97,23 @@ fn choose(t: Talk, level: int) -> int
   if level == 0
     return count
   let guesses = few_guesses
+  # Before the first round with few guesses, it seems to take as long as half of its tokens alone. More guesses then seem to take as long for
+  # each token as the size before them, and only get a turn after that one had its own.
+  let each = one * 0.5
   for size in 0..3
     let w = t.ways[way_rounds + size]
-    # Before the first round of a size, it seems to take as long as half of its tokens alone.
-    let time = one * number(guesses + 1) * 0.5
     if w.time > 0.0
-      time = w.time / w.tokens
-    let rate = (1.0 + likely_right(t, level, guesses)) / time
+      each = w.time / w.tokens / number(guesses + 1)
+    let rate = (1.0 + likely_right(t, level, guesses)) / (each * number(guesses + 1))
     if rate > best
       best = rate
       t.way = way_rounds + size
       count = guesses
     else if w.time > 0.0
-      w.time *= 0.995
+      # So that it gets another chance after a while.
+      w.time *= 0.998
+    if w.time == 0.0
+      return count
     guesses = guesses * 2 + 1
   return count
 

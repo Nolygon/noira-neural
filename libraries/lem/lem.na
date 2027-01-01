@@ -34,7 +34,7 @@ use kernels
 use small
 use practice
 
-const version = "0.0.20"
+const version = "0.0.22"
 
 # `numbers` has them row after row, so the last size counts fastest. A tensor without sizes is a single number.
 record Tensor numbers:[number] sizes:[int]

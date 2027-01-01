@@ -14,7 +14,7 @@ fn pick(t: Talk) -> int
   let shares: [number] = []
   let all = 0.0
   for c in top
-    let share = power_of_e((c.score - top[0].score) / t.heat)
+    let share = number(long_power_of_e(number64((c.score - top[0].score) / t.heat)))
     push(shares, share)
     all += share
   let sum = 0.0

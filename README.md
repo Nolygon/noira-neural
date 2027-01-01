@@ -2,11 +2,11 @@
 
 Runs language models on your own computer. It is a library for [Noira](https://github.com/Nolygon/Noira), with a small program to try it. The program is one file of about 170 KB and needs nothing else.
 
-**Status:** the first version. It works, and it is checked against llama.cpp, but it reads long questions much more slowly than llama.cpp. Names can still change.
+**Status:** the first version. It works, and it is checked against llama.cpp, but it reads long questions more slowly than llama.cpp. Names can still change.
 
 ## Try it
 
-Build the program with Noira 0.3.197 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
+Build the program with Noira 0.3.199 or later. It has no release yet and is still on the branch [claude/project-thread-505m5k](https://github.com/Nolygon/Noira/tree/claude/project-thread-505m5k), so [build it yourself](https://github.com/Nolygon/Noira#readme) from there:
 
 ```sh
 noira build main.na --out build/noira-neural
@@ -52,7 +52,7 @@ fn main()
 
 A file that it can't use gets a message that says why.
 
-Next come faster math, which needs new parts in Noira, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
+Next come faster reading, then graphics cards through Vulkan, more kinds of models, and weights with 3 bits and fewer.
 
 ## Is it right?
 
@@ -63,16 +63,16 @@ Next come faster math, which needs new parts in Noira, then graphics cards throu
 
 ## How fast is it?
 
-Tokens written in a second, on a cloud computer with a Xeon at 2.1 GHz. llama.cpp was built for AVX2, which most PCs have. On processors with more than that, such as AVX-512, it can be faster than here.
+Tokens in a second, on a cloud computer with a Xeon at 2.3 GHz. Each pair has noira-neural first, then llama.cpp, which was built for AVX2, as most PCs have it. On processors with more than that, such as AVX-512, it can be faster than here.
 
-| Model | noira-neural, 1 core | llama.cpp, 1 core | noira-neural, 4 cores | llama.cpp, 4 cores | Memory, noira-neural | Memory, llama.cpp |
-|---|---|---|---|---|---|---|
-| SmolLM2 135M, 8 bits | 55 | 47 | 106 | 159 | 237 MB | 208 MB |
-| Qwen2.5 0.5B, 8 bits | 17 | 14 | 39 | 35 | 592 MB | 721 MB |
-| Qwen2.5 0.5B, 4 bits | 19 | 19 | 36 | 45 | 421 MB | 677 MB |
-| Qwen2.5 0.5B, 16 bits | 1.6 | 10 | 3.9 | 28 | 1,033 MB | 1,284 MB |
+| Model | Writing, 1 core | Writing, 4 cores | Reading, 1 core | Reading, 4 cores | Memory in MB |
+|---|---|---|---|---|---|
+| SmolLM2 135M, 8 bits | 64 / 55 | 150 / 151 | 178 / 300 | 487 / 1,087 | 240 / 216 |
+| Qwen2.5 0.5B, 8 bits | 20 / 18 | 53 / 44 | 68 / 103 | 197 / 383 | 602 / 740 |
+| Qwen2.5 0.5B, 4 bits | 22 / 25 | 65 / 63 | 63 / 107 | 200 / 398 | 430 / 696 |
+| Qwen2.5 0.5B, 16 bits | 14 / 15 | 38 / 39 | 36 / 100 | 126 / 368 | 1,047 / 1,302 |
 
-llama.cpp reads a question much faster still, because it works on many tokens together. Here, reading a token takes over half as long as writing one. The memory includes the part of the file that was used, and room for 2,048 tokens.
+Writing is about as fast as with llama.cpp, and reading a question takes 1.5 to 3 times as long. The question has about 280 tokens, and 32 are written. The memory includes the part of the file that was used, and room for 2,048 tokens. The quality is the same: over the text of the test, both are equally surprised by the next token, to within 0.2%. [CONTRIBUTING.md](CONTRIBUTING.md#measuring) says how to measure it.
 
 ## License
 

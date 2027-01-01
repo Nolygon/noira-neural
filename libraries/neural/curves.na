@@ -2,24 +2,29 @@
 
 const ln_two: number64 = 0.6931471805599453
 
-# e to the power of `x`. Below -87 it is 0, and above 88 it stays at the value for 88.
-fn power_of_e(x: number) -> number
-  if x < -87.0
-    return 0.0
-  if x > 88.0
-    x = 88.0
-  let n = int(floor(x * 1.442695 + 0.5))
-  # What is left is at most half of ln 2.
-  let r = x - number(n) * 0.693359375 + number(n) * 0.00021219444
-  let sum = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * (0.008333334 + r * 0.0013888889)))))
-  return sum * two_to(n)
+# Turns each of the first `count` numbers into e to its power, less 1. Those below -88 count as -88, and those above 88 as 88.
+#
+# This goes from e to the power of x / 256 to that of x in eight steps, and only needs what works for eight numbers at once. Without the 1, the
+# steps keep their precision.
+fn grow(x: [number], count: int)
+  for i in 0..count
+    x[i] = max(-88.0, min(88.0, x[i]))
+  for i in 0..count
+    let r = x[i] * 0.00390625
+    let y1 = r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * (0.008333334 + r * 0.0013888889)))))
+    let y2 = y1 * (2.0 + y1)
+    let y4 = y2 * (2.0 + y2)
+    let y8 = y4 * (2.0 + y4)
+    let y16 = y8 * (2.0 + y8)
+    let y32 = y16 * (2.0 + y16)
+    let y64 = y32 * (2.0 + y32)
+    let y128 = y64 * (2.0 + y64)
+    x[i] = y128 * (2.0 + y128)
 
-# 2 to a power from -126 to 127.
-fn two_to(n: int) -> number
-  return number(number64_of_bits(shift_left(n + 1023, 52)))
-
-# The same with 64 bits, for tables that are made once.
+# e to the power of `x`. Below -700 it is 0. This is slow, and for what happens once.
 fn long_power_of_e(x: number64) -> number64
+  if x < -700.0
+    return 0.0
   let n = int(floor(x / ln_two + 0.5))
   let r = x - number64(n) * ln_two
   let sum: number64 = 1.0
@@ -55,14 +60,19 @@ fn test_long_curves()
   expect(is_near(logarithm(10.0), 2.302585092994046))
   expect(is_near(logarithm(0.001), -6.907755278982137))
 
-fn test_power_of_e()
-  let x: number64 = -86.0
-  while x < 88.0
-    let small = number(x)
+# More than enough for the gates and shares of a model, where 1 is added again.
+fn test_grow()
+  let x = filled(1, 0.0)
+  for i in -870..870
+    let small = number(i) * 0.1
+    x[0] = small
+    grow(x, 1)
     let right = long_power_of_e(number64(small))
-    if abs(number64(power_of_e(small)) - right) > right * 0.0000005
-      expect(power_of_e(small) == number(right))
-    x += 0.0371
-  expect(power_of_e(0.0) == 1.0)
-  expect(power_of_e(-1000.0) == 0.0)
-  expect(power_of_e(1000.0) == power_of_e(88.0))
+    if abs(number64(x[0]) + 1.0 - right) > max(right, 1.0) * 0.00003
+      expect(x[0] == number(right))
+  expect(long_power_of_e(-1000.0) == 0.0)
+  let far = [0.0, -1000.0, 1000.0, 88.0]
+  grow(far, 4)
+  expect(far[0] == 0.0)
+  expect(far[1] < -0.999999 and far[1] >= -1.0)
+  expect(far[2] == far[3])

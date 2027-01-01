@@ -36,6 +36,18 @@ noira build compare.na --out build/compare
 build/compare MODEL.gguf TEXT.txt REFERENCE.txt
 ```
 
+Without `REFERENCE.txt`, it says how much the text surprises the model: the mean of `-ln` of the share that each next token got. Less is better, and `./reference MODEL.gguf 4 surprise < TEXT.txt` says the same for llama.cpp.
+
+## Measuring
+
+`tests/bench.py` measures speed, memory and surprise next to llama.cpp, on Linux. With `--other`, an older build of the program takes part too:
+
+```sh
+python3 tests/bench.py build/noira-neural build/compare ./reference MODEL.gguf --other OLDER
+```
+
+The fast loops in `cpu.na` depend on how they are written. After a change there, `noira check main.na --speed neural` must not list any function whose name begins with `one_` or `four_`.
+
 ## Commits
 
 Commits are named `vX.Y.Z: What changed`, and each one raises the version in `neural.na`.

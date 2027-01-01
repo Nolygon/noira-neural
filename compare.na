@@ -1,10 +1,14 @@
 # Compares the library with llama.cpp: `compare MODEL.gguf TEXT.txt REFERENCE.txt`, where the last file is what `tests/reference.cpp` prints for the
-# same model and text. It says whether the tokens are the same, how far the scores are apart, and for how many tokens both answers agree.
+# same model and text. With only a model and a text, it says how much the text surprises the model, as `tests/reference.cpp` does too.
+# It says whether the tokens are the same, how far the scores are apart, and for how many tokens both answers agree.
 use neural
 
 fn main()
   let model = try neural.open_model(args()[0])
   let what = try read_file(args()[1])
+  if length(args()) == 2
+    try surprise(model, what)
+    return
   let rows = lines(try read_file(args()[2]))
   let tokens = neural.tokens_of(model, what)
   let theirs = try ints_in(rows[0])
@@ -46,3 +50,13 @@ fn ints_in(row: text) -> [int] or mistake
   for word in split(row)
     push(out, try int(word))
   return out
+
+# The mean of -ln(share) that the model gave each token before it saw it.
+fn surprise(model: neural.Model, what: text) or mistake
+  let tokens = neural.tokens_of(model, what)
+  let talk = neural.new_talk(model, 2048)
+  let sum: number64 = 0.0
+  for i in 0..length(tokens) - 1
+    try neural.tell_tokens(model, talk, [tokens[i]])
+    sum += neural.surprise_of(talk, tokens[i + 1])
+  print(f"surprise {round(sum / number64(length(tokens) - 1) * 10000.0) / 10000.0}")

@@ -4,8 +4,14 @@
 //
 // The first line is the tokens of the text. The second is the COUNT tokens that llama.cpp goes on with when it always takes the best one.
 // Then comes a line for each token that the model knows, with its score after the text. The last line says how long it took.
+//
+//   reference MODEL.gguf THREADS surprise < TEXT
+//
+// says how much the text surprises the model: the mean of -ln(share) that it gave each token before it saw it. Less is better.
 #include "llama.h"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <iterator>
@@ -22,9 +28,12 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
     std::vector<llama_token> tokens(text.size() + 8);
     tokens.resize(llama_tokenize(vocab, text.data(), text.size(), tokens.data(), tokens.size(), true, false));
-    for (auto t : tokens) printf("%d ", t);
-    printf("\n");
-    const int count = std::stoi(argv[3]);
+    const bool surprise = std::string(argv[3]) == "surprise";
+    const int count = surprise ? 1 : std::stoi(argv[3]);
+    if (!surprise) {
+        for (auto t : tokens) printf("%d ", t);
+        printf("\n");
+    }
     if (count == 0 || tokens.empty()) return 0;
     llama_context_params params = llama_context_default_params();
     params.n_ctx = 2048;
@@ -32,6 +41,19 @@ int main(int argc, char ** argv) {
     params.n_threads = params.n_threads_batch = std::stoi(argv[2]);
     llama_context * context = llama_init_from_model(model, params);
     const int words = llama_vocab_n_tokens(vocab);
+    if (surprise) {
+        double sum = 0;
+        for (size_t i = 0; i + 1 < tokens.size(); i++) {
+            if (llama_decode(context, llama_batch_get_one(&tokens[i], 1))) return 1;
+            const float * s = llama_get_logits_ith(context, -1);
+            const double most = *std::max_element(s, s + words);
+            double all = 0;
+            for (int t = 0; t < words; t++) all += std::exp(s[t] - most);
+            sum += std::log(all) + most - s[tokens[i + 1]];
+        }
+        printf("surprise %.4f\n", sum / (tokens.size() - 1));
+        return 0;
+    }
     auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const double start = now();
     if (llama_decode(context, llama_batch_get_one(tokens.data(), tokens.size()))) return 1;

@@ -67,7 +67,21 @@ fn test_same_bits()
       put_number(block, 0, score)
       sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
     push(sums, sum)
-  expect(sums == [173272341, 242474306, 235721351, 572215461])
+  expect(sums == [699653408, 164878735, 699775854, 742206049])
+
+# A token gets the same bits with others as alone, so an answer doesn't depend on how a question was split.
+fn test_together()
+  for name in ["f32", "f16", "q8_0", "q4_0"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let what = try read_file("tests/text.txt")
+    let tokens = neural.tokens_of(model, what)
+    expect(length(tokens) > 9)
+    let together = neural.new_talk(model, 0)
+    try neural.tell_tokens(model, together, tokens)
+    let alone = neural.new_talk(model, 0)
+    for token in tokens
+      try neural.tell_tokens(model, alone, [token])
+    expect(together.scores == alone.scores)
 
 # A second question goes on after the first, and all pieces together are what the tokens say.
 fn test_chat()

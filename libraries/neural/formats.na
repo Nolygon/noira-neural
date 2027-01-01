@@ -110,7 +110,7 @@ fn unpack(format: Format, raw: bytes, at: int, count: int, out: [number])
           let size = number(bit_xor(get_byte(raw, from + 192 + i // 16), 128) - 128)
           out[b * 256 + i] = get_number16(raw, from + 208) * size * number(get_byte(whole, i) - 32)
     Format.q4_k
-      let e = new_room(4)
+      let e = new_room()
       for b in 0..count // 256
         let from = at + b * 144
         read_sizes(Format.q4_k, raw, from, 0, 4, 1, e)

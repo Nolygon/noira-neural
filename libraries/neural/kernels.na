@@ -3,7 +3,10 @@
 #
 # The numbers of the words follow each other, as for the processor.
 
-record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0
+#
+# In a table for experts, all of them follow each other with `rows` each, and a word asks `asked` of them. With `apart`, each of these has numbers of its
+# own to multiply. Otherwise they share those of the word. `window` is how many words a head looks at, or 0 for all.
+record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 window=0
 record Now words=0 used=0
 
 bind plan: Plan at 0
@@ -101,7 +104,7 @@ bind whole: [number] at 4
 compute fn gather(index: int)
   if index >= plan.rows
     return
-  let parts = plan.columns // 256
+  let parts = parts_in_row()
   let total = start[index]
   for s in 0..parts
     total += parts_in[index * parts + s]
@@ -127,7 +130,185 @@ shader fn part_of_q6_k(at: int, x: int) -> number
 shader fn four_high(n: int) -> vec4
   return vec4(number(bit_and(n, 3)), number(bit_and(shift_right(n, 8), 3)), number(bit_and(shift_right(n, 16), 3)), number(bit_and(shift_right(n, 24), 3))) * 16.0
 
+# How many parts with 256 weights or fewer a row has.
+shader fn parts_in_row() -> int
+  return (plan.columns + 255) // 256
+
+bind sizes: [int] at 4
+bind chosen: [int] at 7
+
+# Row `index` of a table for experts times a word. The first rows are for the first expert that the first word asks, and then comes the next one. A table
+# without experts is the same with one that everybody asks.
+shader fn row_asked(index: int) -> int
+  return chosen[index // plan.rows] * plan.rows + index % plan.rows
+
+# The place in `from` of the numbers for this row.
+shader fn from_asked(index: int) -> int
+  let which = index // plan.rows
+  return pick(plan.apart != 0, which, which // plan.asked) * (plan.columns // 4)
+
+compute fn ask_mxfp4(index: int)
+  if index >= plan.rows * plan.asked * now.words
+    return
+  let row = row_asked(index)
+  let blocks = plan.columns // 32
+  to[index] = bias[row] + part_of_mxfp4(row * blocks, from_asked(index), blocks)
+
+compute fn split_mxfp4(index: int)
+  let parts = parts_in_row()
+  let which = index // parts
+  if which >= plan.rows * plan.asked
+    return
+  let first = index % parts * 8
+  let blocks = plan.columns // 32
+  to[index] = part_of_mxfp4(row_asked(which) * blocks + first, from_asked(which) + first * 8, min(8, blocks - first))
+
+compute fn ask_q8_0(index: int)
+  if index >= plan.rows * plan.asked * now.words
+    return
+  let row = row_asked(index)
+  let blocks = plan.columns // 32
+  to[index] = bias[row] + part_of_q8_0(row * blocks, from_asked(index), blocks)
+
+compute fn split_q8_0(index: int)
+  let parts = parts_in_row()
+  let which = index // parts
+  if which >= plan.rows * plan.asked
+    return
+  let first = index % parts * 8
+  let blocks = plan.columns // 32
+  to[index] = part_of_q8_0(row_asked(which) * blocks + first, from_asked(which) + first * 8, min(8, blocks - first))
+
+# Blocks with 32 weights of 4 bits each. `mx.na` explains them, and `sizes` has their bytes with the power of 2.
+shader fn part_of_mxfp4(at: int, x: int, blocks: int) -> number
+  let sum = 0.0
+  for b in 0..blocks
+    let all = table[at + b]
+    let part = 0.0
+    for i in 0..4
+      let n = pick_one(all, i)
+      part += dot(four_mxfp4(n), from[x + b * 8 + i]) + dot(four_mxfp4(shift_right(n, 4)), from[x + b * 8 + 4 + i])
+    let power = bit_and(shift_right(sizes[(at + b) // 4], (at + b) % 4 * 8), 255)
+    # Those below are too small for the card.
+    if power > 1
+      sum += part * as_number(shift_left(power - 1, 23))
+  return sum
+
+# The weights for the low halves of four bytes, as `low_halves` in `mx.na` finds them.
+shader fn four_mxfp4(n: int) -> vec4
+  let m = bit_and(n, 117901063)
+  let large = bit_and(shift_right(n, 2), 16843009)
+  let v = m + bit_and(n, large + shift_left(large, 1)) + bit_and(shift_right(m + 16843009, 2), 33686018)
+  let s = bit_and(shift_right(n, 3), 16843009)
+  let all = bit_xor(v + 269488144, shift_left(s, 5) - s) + s
+  return vec4(number(bit_and(all, 31)), number(bit_and(shift_right(all, 8), 31)), number(bit_and(shift_right(all, 16), 31)), number(bit_and(shift_right(all, 24), 31))) - vec4(16.0)
+
+# Blocks with 32 weights of 8 bits each. `sizes` has two steps with 16 bits in each int.
+shader fn part_of_q8_0(at: int, x: int, blocks: int) -> number
+  let sum = 0.0
+  for b in 0..blocks
+    let first = table[(at + b) * 2]
+    let second = table[(at + b) * 2 + 1]
+    let part = 0.0
+    for i in 0..4
+      part += dot(four_signed(pick_one(first, i)), from[x + b * 8 + i]) + dot(four_signed(pick_one(second, i)), from[x + b * 8 + 4 + i])
+    sum += part * number_of_half(bit_and(shift_right(sizes[(at + b) // 2], (at + b) % 2 * 16), 65535))
+  return sum
+
+shader fn four_signed(n: int) -> vec4
+  return vec4(number(shift_right(shift_left(n, 24), 24)), number(shift_right(shift_left(n, 16), 24)), number(shift_right(shift_left(n, 8), 24)), number(shift_right(n, 24)))
+
+bind asked_start: [number] at 3
+bind asked_whole: [number] at 4
+bind asked_chosen: [int] at 5
+
+# Adds up the parts of `split_mxfp4`, `split_q8_0` and `split_plain`.
+compute fn gather_asked(index: int)
+  if index >= plan.rows * plan.asked
+    return
+  let parts = parts_in_row()
+  let total = asked_start[asked_chosen[index // plan.rows] * plan.rows + index % plan.rows]
+  for s in 0..parts
+    total += parts_in[index * parts + s]
+  asked_whole[index] = total
+
 bind weights_in: [vec4] at 2
+
+compute fn ask_plain(index: int)
+  if index >= plan.rows * plan.asked * now.words
+    return
+  let row = row_asked(index)
+  let wide = plan.columns // 4
+  let x = from_asked(index)
+  let total = bias[row]
+  for i in 0..wide
+    total += dot(weights_in[row * wide + i], from[x + i])
+  to[index] = total
+
+compute fn split_plain(index: int)
+  let parts = parts_in_row()
+  let which = index // parts
+  if which >= plan.rows * plan.asked
+    return
+  let first = index % parts * 64
+  let wide = plan.columns // 4
+  let row = row_asked(which)
+  let x = from_asked(which)
+  let sum = 0.0
+  for i in first..min(wide, first + 64)
+    sum += dot(weights_in[row * wide + i], from[x + i])
+  to[index] = sum
+
+bind trust: [number] at 2
+bind best_out: [int] at 3
+bind shares_out: [number] at 4
+
+# The experts that a word trusts most, and their shares, which add up to 1. Of two that it trusts equally, the first one counts.
+compute fn choose_experts(index: int)
+  if index >= now.words
+    return
+  let at = index * plan.rows
+  let to_here = index * plan.asked
+  let last = 0.0
+  let last_at = -1
+  let top = 0.0
+  let sum = 0.0
+  for k in 0..plan.asked
+    let best = -1
+    let most = 0.0
+    for e in 0..plan.rows
+      let x = trust[at + e]
+      if k == 0 or x < last or x == last and e > last_at
+        if best < 0 or x > most
+          best = e
+          most = x
+    if k == 0
+      top = most
+    last = most
+    last_at = best
+    # A word whose numbers went wrong trusts nobody, and may not read outside of the table.
+    best_out[to_here + k] = max(best, 0)
+    let share = exp(most - top)
+    shares_out[to_here + k] = share
+    sum += share
+  for k in 0..plan.asked
+    shares_out[to_here + k] = shares_out[to_here + k] / sum
+
+bind answers: [vec4] at 2
+bind shares_in: [number] at 3
+bind blended: [vec4] at 4
+
+# Adds what the experts answered to the words.
+compute fn blend(index: int)
+  let wide = plan.columns // 4
+  if index >= wide * now.words
+    return
+  let first = index // wide * plan.asked
+  let sum = vec4(0.0)
+  for k in 0..plan.asked
+    sum += answers[(first + k) * wide + index % wide] * shares_in[first + k]
+  blended[index] = blended[index] + sum * plan.scale
+
 
 # Weights that were unpacked to 32 bits.
 compute fn times_plain(index: int)
@@ -158,22 +339,27 @@ bind weights: [vec4] at 3
 bind word_out: [vec4] at 4
 bind lengths: [number] at 5
 
-# One number for each word, and then `normalize` uses it.
+# 16 numbers for each word, so that one word keeps more of the card busy. `normal` adds them up.
 compute fn measure(index: int)
-  if index >= now.words
+  if index >= now.words * 16
     return
   let wide = plan.columns // 4
+  let size = (wide + 15) // 16
+  let first = index // 16 * wide
   let sum = 0.0
-  for i in 0..wide
-    let x = word_in[index * wide + i]
+  for i in index % 16 * size..min(wide, index % 16 * size + size)
+    let x = word_in[first + i]
     sum += dot(x, x)
-  lengths[index] = 1.0 / sqrt(sum / number(plan.columns) + plan.epsilon)
+  lengths[index] = sum
 
 compute fn normal(index: int)
   let wide = plan.columns // 4
   if index >= wide * now.words
     return
-  word_out[index] = word_in[index] * weights[index % wide] * lengths[index // wide]
+  let sum = 0.0
+  for i in 0..16
+    sum += lengths[index // wide * 16 + i]
+  word_out[index] = word_in[index] * weights[index % wide] / sqrt(sum / number(plan.columns) + plan.epsilon)
 
 bind added: [vec4] at 2
 bind words: [vec4] at 3
@@ -201,6 +387,14 @@ compute fn gate_words(index: int)
     return
   let g = gate_in[index]
   gate_out[index] = g / (vec4(1.0) + exp(-g)) * up_in[index]
+
+# The gate of gpt-oss, as `gated_clipped` in `cpu.na`.
+compute fn gate_clipped(index: int)
+  if index >= plan.columns // 4 * plan.asked * now.words
+    return
+  let g = min(gate_in[index], vec4(7.0))
+  let u = max(min(up_in[index], vec4(7.0)), vec4(-7.0))
+  gate_out[index] = g / (vec4(1.0) + exp(g * -1.702)) * (u + vec4(1.0))
 
 bind key_in: [number] at 2
 bind value_in: [number] at 3
@@ -250,12 +444,16 @@ bind query: [vec4] at 2
 bind key: [vec4] at 3
 bind fits: [number] at 4
 
+# The first word that one of the new words looks at.
+shader fn window_start(word: int) -> int
+  return pick(plan.window == 0, 0, max(0, now.used + word + 1 - plan.window))
+
 # How well each word before fits what a head asks for. Item `(word * heads + head) * room + place`.
 compute fn fit(index: int)
   let place = index % plan.room
   let who = index // plan.room
   let word = who // plan.heads
-  if word >= now.words or place > now.used + word
+  if word >= now.words or place > now.used + word or place < window_start(word)
     return
   let head = who % plan.heads
   let four = plan.each // 4
@@ -268,18 +466,21 @@ compute fn fit(index: int)
 
 bind fits_in: [number] at 2
 bind tops: [vec2] at 3
+bind sinks: [number] at 4
 
-# The largest of a head, and the sum of all of them as shares of it.
+# The largest of a head, and the sum of all of them as shares of it. The sink of a head counts as one more, from which nothing comes.
 compute fn top_of(index: int)
   if index >= now.words * plan.heads
     return
   let count = now.used + index // plan.heads + 1
+  let first = window_start(index // plan.heads)
   let at = index * plan.room
-  let top = fits_in[at]
-  for i in 1..count
+  let sink = sinks[index % plan.heads]
+  let top = sink
+  for i in first..count
     top = max(top, fits_in[at + i])
-  let sum = 0.0
-  for i in 0..count
+  let sum = exp(sink - top)
+  for i in first..count
     sum += exp(fits_in[at + i] - top)
   tops[index] = vec2(top, 1.0 / sum)
 
@@ -298,6 +499,6 @@ compute fn learn(index: int)
   let v = head * plan.shared // plan.heads * four + index % four
   let wide = plan.shared * four
   let sum = vec4(0.0)
-  for i in 0..now.used + word + 1
+  for i in window_start(word)..now.used + word + 1
     sum += value[i * wide + v] * (exp(fits_in[at + i] - top.x) * top.y)
   learned[index] = sum

@@ -3,7 +3,7 @@ use neural
 
 # The processor rounds the numbers between the layers for formats with fewer bits, and the card doesn't.
 fn test_card_like_processor()
-  for name in ["f32", "f16"]
+  for name in ["f32", "f16", "experts"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let card = neural.new_talk(model, 0)
     try neural.use_card(model, card)
@@ -11,14 +11,15 @@ fn test_card_like_processor()
 
 # So those formats are compared with the same weights as 32-bit numbers.
 fn test_packed_like_unpacked()
-  let model = try neural.open_model("tests/q4_k_m.gguf")
-  let packed = neural.new_talk(model, 0)
-  try neural.use_card(model, packed)
-  let other = try neural.open_model("tests/q4_k_m.gguf")
-  other.unpacks = true
-  let plain = neural.new_talk(other, 0)
-  try neural.use_card(other, plain)
-  try both_say_the_same(model, packed, other, plain)
+  for name in ["q4_k_m", "q8_0", "experts-mxfp4"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let packed = neural.new_talk(model, 0)
+    try neural.use_card(model, packed)
+    let other = try neural.open_model(f"tests/{name}.gguf")
+    other.unpacks = true
+    let plain = neural.new_talk(other, 0)
+    try neural.use_card(other, plain)
+    try both_say_the_same(model, packed, other, plain)
 
 fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.Model, other: neural.Talk) or mistake
   let all = neural.tokens_of(model, "the cat and the dog went up the hill to look at the sea, and then the cat went home again")
@@ -33,7 +34,7 @@ fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.
 
 # Words that go through the card together have to give what they give one after the other.
 fn test_together_or_alone()
-  for name in ["f32", "q4_k_m"]
+  for name in ["f32", "q4_k_m", "q8_0", "experts", "experts-mxfp4"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let all = neural.tokens_of(model, "the cat and the dog went up the hill")
     let together = neural.new_talk(model, 0)
@@ -47,25 +48,41 @@ fn test_together_or_alone()
       expect(abs(together.scores[i] - alone.scores[i]) < 0.001)
 
 fn test_answer_on_card()
-  let model = try neural.open_model("tests/f16.gguf")
-  let answers: [text] = []
-  for card in [false, true]
-    let talk = neural.new_talk(model, 0)
-    if card
-      try neural.use_card(model, talk)
-    talk.most = 40
-    try neural.tell(model, talk, "the cat and the cat")
-    let all = ""
-    while neural.next_piece(model, talk)
-      all += talk.piece
-    expect(talk.trouble == "")
-    push(answers, all)
-  expect(answers[0] == answers[1])
+  for name in ["f16", "experts"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let answers: [text] = []
+    for card in [false, true]
+      let talk = neural.new_talk(model, 0)
+      if card
+        try neural.use_card(model, talk)
+      talk.most = 40
+      try neural.tell(model, talk, "the cat and the cat")
+      let all = ""
+      while neural.next_piece(model, talk)
+        all += talk.piece
+      expect(talk.trouble == "")
+      push(answers, all)
+    expect(answers[0] == answers[1])
+
+fn why_no_card(model: neural.Model) -> text
+  neural.use_card(model, neural.new_talk(model, 0)) else problem
+    return problem.message
+  return ""
 
 fn test_card_refuses()
-  for name, why in {"hybrid": "keep a state", "experts": "several experts"}
-    let model = try neural.open_model(f"tests/{name}.gguf")
-    let said = ""
-    neural.use_card(model, neural.new_talk(model, 0)) else problem
-      said = problem.message
-    expect(contains(said, why))
+  expect(contains(why_no_card(try neural.open_model("tests/hybrid.gguf")), "keep a state"))
+  # Experts in another format would grow to 32 bits.
+  let model = try neural.open_model("tests/experts-mxfp4.gguf")
+  let other = try neural.open_model("tests/q4_0.gguf")
+  model.tables[model.layers[0].query].format = other.tables[other.layers[0].query].format
+  expect(contains(why_no_card(model), "q4_0"))
+  # About 1,000 GB, which no card has, in tables that are small enough one by one. Nothing of it is sent.
+  let large = try neural.open_model("tests/f32.gguf")
+  for i in 0..10000
+    let t = copy(large.tables[large.out])
+    t.name = f"more {i}"
+    t.columns = 1024
+    t.rows = 25600
+    push(large.tables, t)
+  let said = why_no_card(large)
+  expect(contains(said, "MB on the graphics card") and contains(said, "MB are free"))

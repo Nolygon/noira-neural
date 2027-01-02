@@ -60,7 +60,7 @@ fn usage() -> text
   out += "\n  --effort low  how long a model that thinks does so before it answers: low, medium or high. That counts for --most too"
   out += "\n  --helper SMALL.gguf   a smaller model with the same tokens, which guesses what this one will say. The answer stays the same"
   out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
-  out += "\n  --card        lets the graphics card do the work, through Vulkan. Files named Q4_K_M take the least memory there"
+  out += "\n  --card        lets the graphics card do the work, through Vulkan. Weights in Q4_K_M, Q8_0 and MXFP4 stay small there"
   out += "\n  --port 8080   where `serve` listens"
   out += "\n  --speed       says at the end how long it took"
   return out

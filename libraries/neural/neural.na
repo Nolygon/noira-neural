@@ -17,7 +17,7 @@ use curves
 use guess
 use card
 
-const version = "0.0.37"
+const version = "0.0.38"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 llama3 smollm gpt4o
@@ -168,8 +168,8 @@ fn help_with(m: Model, t: Talk, path: text) or mistake
   t.helper = Helper(model=small, talk=own)
 
 # Lets the graphics card do the work of a new conversation, and gives back what its maker calls it. Its answers differ a little from those of the
-# processor, which rounds more. The conversation may get less room, because lists on a card have a largest size. If the card fails later, `trouble`
-# says why, and the answer ends.
+# processor, which rounds more. When the card hasn't got enough memory for the room, that is a mistake, and its message says how much would fit. If the card
+# fails later, `trouble` says why, and the answer ends.
 fn use_card(m: Model, t: Talk) -> text or mistake
   if t.used > 0
     fail "only a new conversation can move to the graphics card."

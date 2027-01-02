@@ -5,8 +5,9 @@
 
 #
 # In a table for experts, all of them follow each other with `rows` each, and a word asks `asked` of them. With `apart`, each of these has numbers of its
-# own to multiply. Otherwise they share those of the word. `window` is how many words a head looks at, or 0 for all.
-record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 window=0
+# own to multiply. Otherwise they share those of the word. `window` is how many words a head looks at, or 0 for all. With `small`, keys and
+# values are kept with 16 bits.
+record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 window=0 small=0
 record Now words=0 used=0
 
 bind plan: Plan at 0
@@ -147,12 +148,16 @@ shader fn from_asked(index: int) -> int
   let which = index // plan.rows
   return pick(plan.apart != 0, which, which // plan.asked) * (plan.columns // 4)
 
+# 64 rows for all who ask, and then the next 64. Words often ask the same expert, and its rows are still near the card's processors then.
 compute fn ask_mxfp4(index: int)
-  if index >= plan.rows * plan.asked * now.words
+  let asks = plan.asked * now.words
+  let r = index // 64 // asks * 64 + index % 64
+  if r >= plan.rows
     return
-  let row = row_asked(index)
+  let which = index // 64 % asks * plan.rows + r
+  let row = row_asked(which)
   let blocks = plan.columns // 32
-  to[index] = bias[row] + part_of_mxfp4(row * blocks, from_asked(index), blocks)
+  to[which] = bias[row] + part_of_mxfp4(row * blocks, from_asked(which), blocks)
 
 compute fn split_mxfp4(index: int)
   let parts = parts_in_row()
@@ -399,8 +404,22 @@ compute fn gate_clipped(index: int)
 bind key_in: [number] at 2
 bind value_in: [number] at 3
 bind turns: [vec2] at 4
-bind keys: [number] at 5
-bind values: [number] at 6
+bind keys: [int] at 5
+bind values: [int] at 6
+
+# Two numbers with 16 bits each, the nearest there are. The sums with the bits of 2 to the power of 112 and -112 move the place of the power. Those below 0.00006 become 0.
+shader fn two_halves(a: number, b: number) -> int
+  return bit_or(half_of(a), shift_left(half_of(b), 16))
+
+shader fn half_of(x: number) -> int
+  let size = shift_right(as_int(min(abs(x), 65504.0) * as_number(125829120)) + 4096, 13)
+  return pick(x < 0.0, bit_or(size, 32768), size)
+
+shader fn four_halves(n: ivec2) -> vec4
+  return vec4(quick_half(n.x), quick_half(shift_right(n.x, 16)), quick_half(n.y), quick_half(shift_right(n.y, 16))) * as_number(2004877312)
+
+shader fn quick_half(n: int) -> number
+  return as_number(bit_or(shift_left(bit_and(n, 32767), 13), shift_left(bit_and(n, 32768), 16)))
 
 # Turns number `i` of a head by the angle of its pair.
 shader fn turned(a: number, b: number, turn: vec2, second: bool) -> number
@@ -412,19 +431,30 @@ shader fn first_of(i: int) -> int
 shader fn pair_of(i: int) -> int
   return pick(plan.halves != 0, i % (plan.each // 2), i // 2)
 
-# Keeps the keys, turned, and the values of the new words.
+# Keeps the keys, turned, and the values of the new words, two numbers at a time.
 compute fn keep(index: int)
   let less = plan.each * plan.shared
-  if index >= less * now.words
+  if index * 2 >= less * now.words
     return
-  let word = index // less
+  let place = now.used * less // 2 + index
+  let a = turned_key(index * 2)
+  let b = turned_key(index * 2 + 1)
+  if plan.small != 0
+    keys[place] = two_halves(a, b)
+    values[place] = two_halves(value_in[index * 2], value_in[index * 2 + 1])
+    return
+  keys[place * 2] = as_int(a)
+  keys[place * 2 + 1] = as_int(b)
+  values[place * 2] = as_int(value_in[index * 2])
+  values[place * 2 + 1] = as_int(value_in[index * 2 + 1])
+
+shader fn turned_key(index: int) -> number
+  let word = index // (plan.each * plan.shared)
   let i = index % plan.each
   let a = index - i + first_of(i)
   let b = a + pick(plan.halves != 0, plan.each // 2, 1)
   let second = pick(plan.halves != 0, i >= plan.each // 2, i % 2 == 1)
-  let place = now.used * less + index
-  keys[place] = turned(key_in[a], key_in[b], turns[word * (plan.each // 2) + pair_of(i)], second)
-  values[place] = value_in[index]
+  return turned(key_in[a], key_in[b], turns[word * (plan.each // 2) + pair_of(i)], second)
 
 bind asked: [number] at 2
 bind asked_turned: [number] at 4
@@ -442,27 +472,90 @@ compute fn turn_query(index: int)
 
 bind query: [vec4] at 2
 bind key: [vec4] at 3
+bind small_key: [ivec2] at 3
 bind fits: [number] at 4
 
 # The first word that one of the new words looks at.
 shader fn window_start(word: int) -> int
   return pick(plan.window == 0, 0, max(0, now.used + word + 1 - plan.window))
 
-# How well each word before fits what a head asks for. Item `(word * heads + head) * room + place`.
+# 16 words before are a part, and the first part begins with the first word that any of the new words looks at. `parts_to_see` in `card.na` is the same.
+shader fn parts_seen() -> int
+  return (now.used + now.words - window_start(0) + 15) // 16
+
+# What a head has in `fits`: a number for each place, and then two for each part.
+shader fn fits_of_head() -> int
+  return plan.room + (plan.room + 15) // 16 * 2
+
+shader fn four_fits(x: vec4, k: int, wide: int) -> vec4
+  return vec4(dot(x, key[k]), dot(x, key[k + wide]), dot(x, key[k + wide * 2]), dot(x, key[k + wide * 3]))
+
+shader fn four_small_fits(x: vec4, k: int, wide: int) -> vec4
+  return vec4(dot(x, four_halves(small_key[k])), dot(x, four_halves(small_key[k + wide])), dot(x, four_halves(small_key[k + wide * 2])), dot(x, four_halves(small_key[k + wide * 3])))
+
+# How well each word before fits what a head asks for, for one part of them: 16 places at once, so that what the head asks for is only read once. All heads
+# come for one part, and then for the next one, because several heads share their keys.
 compute fn fit(index: int)
-  let place = index % plan.room
-  let who = index // plan.room
-  let word = who // plan.heads
-  if word >= now.words or place > now.used + word or place < window_start(word)
+  let heads_now = plan.heads * now.words
+  if index // heads_now >= parts_seen()
     return
-  let head = who % plan.heads
   let four = plan.each // 4
-  let q = who * four
-  let k = (place * plan.shared + head * plan.shared // plan.heads) * four
-  let sum = 0.0
+  let wide = plan.shared * four
+  let a = vec4(0.0)
+  let b = vec4(0.0)
+  let c = vec4(0.0)
+  let d = vec4(0.0)
   for i in 0..four
-    sum += dot(query[q + i], key[k + i])
-  fits[index] = sum
+    let x = query[index % heads_now * four + i]
+    let k = (window_start(0) + index // heads_now * 16) * wide + index % plan.heads * plan.shared // plan.heads * four + i
+    a += four_fits(x, k, wide)
+    b += four_fits(x, k + wide * 4, wide)
+    c += four_fits(x, k + wide * 8, wide)
+    d += four_fits(x, k + wide * 12, wide)
+  keep_fits(index, a, b, c, d)
+
+# The same for keys with 16 bits. A branch in the loop would slow both down.
+compute fn fit_small(index: int)
+  let heads_now = plan.heads * now.words
+  if index // heads_now >= parts_seen()
+    return
+  let four = plan.each // 4
+  let wide = plan.shared * four
+  let a = vec4(0.0)
+  let b = vec4(0.0)
+  let c = vec4(0.0)
+  let d = vec4(0.0)
+  for i in 0..four
+    let x = query[index % heads_now * four + i]
+    let k = (window_start(0) + index // heads_now * 16) * wide + index % plan.heads * plan.shared // plan.heads * four + i
+    a += four_small_fits(x, k, wide)
+    b += four_small_fits(x, k + wide * 4, wide)
+    c += four_small_fits(x, k + wide * 8, wide)
+    d += four_small_fits(x, k + wide * 12, wide)
+  keep_fits(index, a, b, c, d)
+
+# Keeps the places that count, with the largest of them and the sum of all as shares of that one.
+shader fn keep_fits(index: int, a: vec4, b: vec4, c: vec4, d: vec4)
+  let heads_now = plan.heads * now.words
+  let who = index % heads_now
+  let part = index // heads_now
+  let word = who // plan.heads
+  let at = who * fits_of_head()
+  let first = window_start(0) + part * 16
+  let begin = max(first, window_start(word))
+  let end = min(first + 16, now.used + word + 1)
+  let top = -1000000000.0
+  for place in begin..end
+    let i = place - first
+    let four_of = pick(i < 8, pick(i < 4, a, b), pick(i < 12, c, d))
+    let sum = pick(i % 4 < 2, pick(i % 4 == 0, four_of.x, four_of.y), pick(i % 4 == 2, four_of.z, four_of.w))
+    fits[at + place] = sum
+    top = max(top, sum)
+  let all = 0.0
+  for place in begin..end
+    all += exp(fits[at + place] - top)
+  fits[at + plan.room + part * 2] = top
+  fits[at + plan.room + part * 2 + 1] = all
 
 bind fits_in: [number] at 2
 bind tops: [vec2] at 3
@@ -472,19 +565,18 @@ bind sinks: [number] at 4
 compute fn top_of(index: int)
   if index >= now.words * plan.heads
     return
-  let count = now.used + index // plan.heads + 1
-  let first = window_start(index // plan.heads)
-  let at = index * plan.room
+  let at = index * fits_of_head() + plan.room
   let sink = sinks[index % plan.heads]
   let top = sink
-  for i in first..count
-    top = max(top, fits_in[at + i])
+  for i in 0..parts_seen()
+    top = max(top, fits_in[at + i * 2])
   let sum = exp(sink - top)
-  for i in first..count
-    sum += exp(fits_in[at + i] - top)
+  for i in 0..parts_seen()
+    sum += fits_in[at + i * 2 + 1] * exp(fits_in[at + i * 2] - top)
   tops[index] = vec2(top, 1.0 / sum)
 
 bind value: [vec4] at 4
+bind small_value: [ivec2] at 4
 bind learned: [vec4] at 5
 
 compute fn learn(index: int)
@@ -495,10 +587,26 @@ compute fn learn(index: int)
     return
   let head = who % plan.heads
   let top = tops[who]
-  let at = who * plan.room
+  let at = who * fits_of_head()
   let v = head * plan.shared // plan.heads * four + index % four
   let wide = plan.shared * four
   let sum = vec4(0.0)
   for i in window_start(word)..now.used + word + 1
     sum += value[i * wide + v] * (exp(fits_in[at + i] - top.x) * top.y)
+  learned[index] = sum
+
+compute fn learn_small(index: int)
+  let four = plan.each // 4
+  let who = index // four
+  let word = who // plan.heads
+  if word >= now.words
+    return
+  let head = who % plan.heads
+  let top = tops[who]
+  let at = who * fits_of_head()
+  let v = head * plan.shared // plan.heads * four + index % four
+  let wide = plan.shared * four
+  let sum = vec4(0.0)
+  for i in window_start(word)..now.used + word + 1
+    sum += four_halves(small_value[i * wide + v]) * (exp(fits_in[at + i] - top.x) * top.y)
   learned[index] = sum

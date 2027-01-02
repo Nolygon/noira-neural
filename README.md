@@ -80,7 +80,7 @@ The comments in [neural.na](libraries/neural/neural.na) describe every function.
 | Models | The kinds `llama`, `qwen2`, `granitehybrid`, which mixes Mamba 2 with attention, and `gpt-oss`, whose layers have several experts. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M, [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) and [gpt-oss 20B](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF), which needs about 12 GB of free memory, or of a graphics card with `--card` |
 | Weights | 32 and 16 bits, 8 bits as `Q8_0`, 4 bits as `Q4_0`, files with `Q4_K_M` in their name, which mix `Q4_K`, `Q6_K` and sometimes `Q5_0`, and `MXFP4`, in which gpt-oss comes |
 | Tokens | The ways of Qwen 2, SmolLM, Granite 4 and GPT-4o. Models that cut text in another way, such as Llama 3, are refused for now |
-| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere. With `--card`, a graphics card through Vulkan, except for models that keep a state. Weights in Q4_K, Q6_K, Q8_0 and MXFP4 stay as small there as in the file, and others take 32 bits each. Before anything goes there, it checks whether the card has enough memory |
+| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere. With `--card`, a graphics card through Vulkan, except for models that keep a state. Weights in Q4_K, Q6_K, Q8_0 and MXFP4 stay as small there as in the file, and others take 32 bits each. Before anything goes there, it checks whether the card has enough memory, and otherwise says how long a conversation would fit. gpt-oss 20B with `--room 32768` takes about 13 GB there |
 
 A file that it can't use gets a message that says why.
 

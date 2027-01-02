@@ -1,13 +1,19 @@
 # Tests for the graphics card. They need Vulkan, which can be one in software, such as Mesa's.
 use neural
 
-# The processor rounds the numbers between the layers for formats with fewer bits, and the card doesn't.
+# The processor rounds the numbers between the layers for formats with fewer bits, and the card doesn't. With experts, the card keeps
+# what each word said with 16 bits, which moves these scores by up to 0.02.
+fn limit_for(name: text) -> number
+  if name == "experts"
+    return 0.03
+  return 0.001
+
 fn test_card_like_processor()
   for name in ["f32", "f16", "experts"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let card = neural.new_talk(model, 0)
     try neural.use_card(model, card)
-    try both_say_the_same(model, neural.new_talk(model, 0), model, card)
+    try both_say_the_same(model, neural.new_talk(model, 0), model, card, limit_for(name))
 
 # So those formats are compared with the same weights as 32-bit numbers.
 fn test_packed_like_unpacked()
@@ -19,9 +25,9 @@ fn test_packed_like_unpacked()
     other.unpacks = true
     let plain = neural.new_talk(other, 0)
     try neural.use_card(other, plain)
-    try both_say_the_same(model, packed, other, plain)
+    try both_say_the_same(model, packed, other, plain, 0.001)
 
-fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.Model, other: neural.Talk) or mistake
+fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.Model, other: neural.Talk, limit: number) or mistake
   let all = neural.tokens_of(model, "the cat and the dog went up the hill to look at the sea, and then the cat went home again")
   expect(length(all) > 34)
   # Several words together, then one alone, then the rest.
@@ -30,7 +36,28 @@ fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.
     try neural.tell_tokens(other_model, other, part)
     expect(one.used == other.used and one.told == other.told)
     for i in 0..model.words
-      expect(abs(one.scores[i] - other.scores[i]) < 0.001)
+      expect(abs(one.scores[i] - other.scores[i]) < limit)
+
+# A room that was too large for the card before, and a text that is many times longer than the window of half of the layers. Its parts begin and end anywhere.
+fn test_long_conversation()
+  for name in ["f32", "experts"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    model.longest = 40000
+    let card = neural.new_talk(model, 0)
+    try neural.use_card(model, card)
+    expect(card.room == 40000)
+    let own = neural.new_talk(model, 2000)
+    let all = neural.tokens_of(model, try read_file("tests/long.txt"))
+    while length(all) < 1500
+      push_all(all, copy(all))
+    let from = 0
+    for to in [1, 2, 700, 701, 750, 1499, 1500]
+      let part = slice(all, from, to)
+      try neural.tell_tokens(model, card, part)
+      try neural.tell_tokens(model, own, part)
+      from = to
+      for i in 0..model.words
+        expect(abs(card.scores[i] - own.scores[i]) < limit_for(name))
 
 # Words that go through the card together have to give what they give one after the other.
 fn test_together_or_alone()

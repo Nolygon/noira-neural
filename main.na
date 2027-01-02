@@ -140,6 +140,8 @@ fn show_scores(m: neural.Model, o: Options) or mistake
 
 fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
   let talk = neural.new_talk(m, o.room)
+  if talk.room < o.room
+    print_error(f"this model can't have more room than {talk.room} tokens, so that is used in place of {o.room}.")
   if o.card
     let name = try neural.use_card(m, talk)
     if o.speed

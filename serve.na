@@ -35,6 +35,8 @@ fn serve_model(path: text, port: int, room: int, card: bool)
   if not model.chats
     stop_with("this model has no chat, or one that doesn't work yet.")
   let talk = neural.new_talk(model, room)
+  if talk.room < room
+    print_error(f"this model can't have more room than {talk.room} tokens, so that is used in place of {room}.")
   if card
     let found = neural.use_card(model, talk) else problem
       stop_with(problem.message)

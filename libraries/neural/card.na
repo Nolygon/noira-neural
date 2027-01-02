@@ -21,8 +21,9 @@ const most_started = 4194240
 
 # A conversation on the card. The lists are places in `card`. `now` says how many words are new, and `one` always says one. `single` and `many`
 # are the jobs for all layers, for one word and for several, and `scored` those that give the scores. `nothing` has only zeros, and `sent` is
-# what goes to the card, which the next table of the same size uses again.
-record CardTalk card:lem.Card most=1 splits=false parts:[int] room=0 now=0 one=0 word=0 turns=0 scores=0 single:[int] many:[int] scored:[int] row:[number] words:[number] angles:[number] nothing=0 kernels:{text: int} sent:[number]
+# what goes to the card, which the next table of the same size uses again. `fits` are the jobs that start more often the
+# longer the conversation is, and `windows` how many words each of them looks back.
+record CardTalk card:lem.Card most=1 splits=false parts:[int] room=0 now=0 one=0 word=0 turns=0 scores=0 single:[int] many:[int] scored:[int] row:[number] words:[number] angles:[number] nothing=0 kernels:{text: int} sent:[number] fits:[int] windows:[int]
 
 # Puts a model on the card, with room for `room` tokens.
 fn open_card_talk(m: Model, room: int, most: int, splits: bool) -> CardTalk or mistake
@@ -37,9 +38,8 @@ fn open_card_talk(m: Model, room: int, most: int, splits: bool) -> CardTalk or m
       fail f"`{t.name}` has the format {t.format}, and models that are made of several experts only run on the graphics card with MXFP4, Q8_0, F16 and F32."
   if room < 1 or room > m.longest
     room = m.longest
-  # `fit` starts once for each word, head and place. In a long conversation, fewer words go through together.
-  most = clamp(most_started // (m.heads * room), 4, most)
-  room = min(room, most_started // (most * m.heads))
+  # In a very long conversation, fewer words go through together.
+  most = clamp(most_started // (m.heads * parts_to_see(0, room, 0)), 1, most)
   let s = CardTalk(card=try lem.open_card(), most=most, splits=splits, room=room, row=filled(m.width, 0.0), words=filled(m.width * most, 0.0), angles=filled(m.each * most, 0.0))
   let c = s.card
   if not c
@@ -74,7 +74,7 @@ fn fill_card(m: Model, s: CardTalk, c: lem.Card) or mistake
   let turned = try room_for(c, all_heads * most)
   let key = try room_for(c, less * most)
   let value = try room_for(c, less * most)
-  let fits = try room_for(c, room * m.heads * most)
+  let fits = try room_for(c, fits_for_head(room) * m.heads * most)
   let tops = try room_for(c, 2 * m.heads * most)
   let gated = try room_for(c, m.inner * asked * most)
   let upped = try room_for(c, m.inner * asked * most)
@@ -88,6 +88,9 @@ fn fill_card(m: Model, s: CardTalk, c: lem.Card) or mistake
   let halves = 0
   if m.halves
     halves = 1
+  let small = 0
+  if kept_bytes(m) == 2
+    small = 1
   let adds_up = false
   for t in m.tables
     if t.format == Format.q4_k and packed_on_card(m, t)
@@ -105,11 +108,12 @@ fn fill_card(m: Model, s: CardTalk, c: lem.Card) or mistake
     trusted = try room_for(c, asked * most)
     answers = try room_for(c, m.width * asked * most)
   for layer in m.layers
-    let keys = try room_for(c, less * room)
-    let values = try room_for(c, less * room)
+    # `fit` reads 16 keys at once, also those behind the last one.
+    let keys = try room_for(c, less * (room + 16) * kept_bytes(m) // 4)
+    let values = try room_for(c, less * room * kept_bytes(m) // 4)
     let look_norm = try list_of(c, layer.look_norm)
     let think_norm = try list_of(c, layer.think_norm)
-    let heads = try plan_of(m, c, s, Plan(halves=halves, scale=m.look_scale, window=layer.window))
+    let heads = try plan_of(m, c, s, Plan(halves=halves, scale=m.look_scale, window=layer.window, small=small))
     let sinks = no_sinks
     if length(layer.sinks) > 0
       sinks = try list_of(c, layer.sinks)
@@ -120,11 +124,22 @@ fn fill_card(m: Model, s: CardTalk, c: lem.Card) or mistake
     try times(m, c, s, layer.query, normed, sums, try bias_or(c, layer.query_bias, s.nothing), query, 0)
     try times(m, c, s, layer.key, normed, sums, try bias_or(c, layer.key_bias, s.nothing), key, 1)
     try times(m, c, s, layer.value, normed, sums, try bias_or(c, layer.value_bias, s.nothing), value, 2)
-    try both(c, s, spirv(keep), "keep", [heads, s.now, key, value, s.turns, keys, values], less)
+    try both(c, s, spirv(keep), "keep", [heads, s.now, key, value, s.turns, keys, values], less // 2)
     try both(c, s, spirv(turn_query), "turn_query", [heads, s.now, query, s.turns, turned], all_heads)
-    try both(c, s, spirv(fit), "fit", [heads, s.now, turned, keys, fits], room * m.heads)
+    let parts = parts_to_see(0, room, layer.window)
+    if layer.window > 0
+      parts = min(room, layer.window + most) // 16 + 1
+    if small == 1
+      try both(c, s, spirv(fit_small), "fit_small", [heads, s.now, turned, keys, fits], parts * m.heads)
+    else
+      try both(c, s, spirv(fit), "fit", [heads, s.now, turned, keys, fits], parts * m.heads)
+    push_all(s.fits, [s.single[length(s.single) - 1], s.many[length(s.many) - 1]])
+    push_all(s.windows, [layer.window, layer.window])
     try both(c, s, spirv(top_of), "top_of", [heads, s.now, fits, tops, sinks], m.heads)
-    try both(c, s, spirv(learn), "learn", [heads, s.now, fits, tops, values, query], all_heads // 4)
+    if small == 1
+      try both(c, s, spirv(learn_small), "learn_small", [heads, s.now, fits, tops, values, query], all_heads // 4)
+    else
+      try both(c, s, spirv(learn), "learn", [heads, s.now, fits, tops, values, query], all_heads // 4)
     if adds_up
       try both(c, s, spirv(sum_up), "sum_up", [spread, s.now, query, sums], all_heads // 32)
     try times(m, c, s, layer.look_out, query, sums, try bias_or(c, layer.look_out_bias, s.nothing), normed, 0)
@@ -195,15 +210,17 @@ fn has_room(m: Model, s: CardTalk, c: lem.Card) or mistake
   let less = m.each * m.shared
   let asked = max(m.asked, 1)
   # What was said so far, how well it fits, and the numbers between the layers.
-  let talk = 8 * less * s.room * length(m.layers) + 4 * s.most * (s.room * m.heads + 8 * max(m.width, m.each * m.heads) + 4 * asked * max(m.width, m.inner))
-  let list = max(s.room * m.heads * s.most, less * s.room) * 4
+  let talk = 2 * kept_bytes(m) * less * s.room * length(m.layers) + 4 * s.most * (fits_for_head(s.room) * m.heads + 8 * max(m.width, m.each * m.heads) + 4 * asked * max(m.width, m.inner))
+  let list = max(fits_for_head(s.room) * m.heads * s.most, less * (s.room + 16) * kept_bytes(m) // 4) * 4
   if list > list_limit
     fail f"a conversation of {s.room} tokens needs a list of {list // 1048576} MB, and this graphics card can have {list_limit // 1048576} MB. A smaller room helps."
   # The card also gives each of the many small lists a block of its own.
   let needs = weights + talk + 134217728
   let free = free_on_card(c)
   if free >= 0 and needs > free
-    fail f"the model and a conversation of {s.room} tokens need {needs // 1048576} MB on the graphics card, and {free // 1048576} MB are free there. {talk // 1048576} MB of that are for the conversation."
+    # What the conversation takes grows about evenly with its room.
+    let fit = max(0, talk - (needs - free)) // (talk // s.room + 1)
+    fail f"the model and a conversation of {s.room} tokens need {needs // 1048576} MB on the graphics card, and {free // 1048576} MB are free there. {talk // 1048576} MB of that are for the conversation, and there is enough for about {fit} tokens."
 
 # Reading the scores from memory that the processor doesn't keep in its cache takes longer than half of the layers. LEM takes the first kind that works.
 fn use_cached_memory(c: lem.Card)
@@ -258,6 +275,9 @@ fn feed_card(m: Model, s: CardTalk, tokens: [int], used: int, scores: [number]) 
         s.angles[(w * half + i) * 2] = cos(angle) * m.turn_scale
         s.angles[(w * half + i) * 2 + 1] = sin(angle) * m.turn_scale
     say_now(c, s.now, words, used)
+    for i, job in s.fits
+      # For 64 in each group.
+      c.jobs[job].groups = (parts_to_see(used, words, s.windows[i]) * words * m.heads + 63) // 64
     let jobs: [int] = []
     if words == 1
       # Only its own numbers go to the card.
@@ -280,6 +300,23 @@ fn feed_card(m: Model, s: CardTalk, tokens: [int], used: int, scores: [number]) 
     for i in 0..length(scores)
       scores[i] *= m.score_scale
 
+# How many parts of 16 words some new ones look at, as `parts_seen` in `kernels.na`.
+fn parts_to_see(used: int, words: int, window: int) -> int
+  let first = 0
+  if window > 0
+    first = max(0, used + 1 - window)
+  return (used + words - first + 15) // 16
+
+fn fits_for_head(room: int) -> int
+  return room + (room + 15) // 16 * 2
+
+# How many bytes each number of a key or value has. Models with experts leave so little of a card that their long conversations only fit with 16 bits. That
+# moves the scores by up to 0.3%, which is less than what rounding the weights does to such a model, but it would show in others.
+fn kept_bytes(m: Model) -> int
+  if m.asked > 0
+    return 2
+  return 4
+
 fn say_now(c: lem.Card, list: int, words: int, used: int)
   let b = bytes(16)
   put_int32(b, 0, words)
@@ -301,7 +338,7 @@ fn bias_or(c: lem.Card, bias: [number], nothing: int) -> int or mistake
 
 # Sends a plan to the card, with what is the same for the whole model.
 fn plan_of(m: Model, c: lem.Card, s: CardTalk, p: Plan) -> int or mistake
-  let b = bytes(48)
+  let b = bytes(52)
   put_int32(b, 0, p.rows)
   put_int32(b, 4, p.columns)
   put_int32(b, 8, m.heads)
@@ -314,7 +351,8 @@ fn plan_of(m: Model, c: lem.Card, s: CardTalk, p: Plan) -> int or mistake
   put_int32(b, 36, p.asked)
   put_int32(b, 40, p.apart)
   put_int32(b, 44, p.window)
-  let list = try lem.new_list(c, 48, true)
+  put_int32(b, 48, p.small)
+  let list = try lem.new_list(c, 52, true)
   lem.fill_shared(c, list, b)
   return list
 
@@ -385,8 +423,12 @@ fn ask_job(m: Model, c: lem.Card, s: CardTalk, t: Table, lists: [int], count: in
   if not has_blocks(m, t)
     return try job_of(c, s, spirv(ask_plain), "ask_plain", lists, count)
   if t.format == Format.mxfp4
-    return try job_of(c, s, spirv(ask_mxfp4), "ask_mxfp4", lists, count)
+    # Whole groups of rows for each who asks.
+    return try job_of(c, s, spirv(ask_mxfp4), "ask_mxfp4", lists, count // t.rows * whole_groups_of(t.rows))
   return try job_of(c, s, spirv(ask_q8_0), "ask_q8_0", lists, count)
+
+fn whole_groups_of(rows: int) -> int
+  return (rows + 63) // 64 * 64
 
 # How many parts with up to 256 weights a row has, as `parts_in_row` in `kernels.na`.
 fn parts_of(columns: int) -> int

@@ -1,0 +1,13 @@
+The HTTPServer wasn't ready, so iPhoneUsers waited 1234567 seconds… "Don't!", she'd said; I'LL go, they'Ve gone. It'ſo.
+  Tiếng Việt: Thủ đô của Việt Nam là Hà Nội. ĐÂY LÀ chữ HOA và chữ thường, ƯỚCmơ.
+def readFile(path):
+	if path == "/usr/bin//x":
+		return open(path)[0:3]  # //comment/
+
+
+
+🙂👍🏽👨‍👩‍👧 ½ ² ٣٤٥ 12.5% $9,99 éa ́x ́ABC !́B Á́bC
+日本語のテキストとカタカナABCあDEF 中文，标点。한국어 ǅabc ʰAbʰ ЖукиИЛюди Ελληνικά ΑΒγ 　x   y
+
+/ z/
+/end   

@@ -1,5 +1,7 @@
 # Makes the tiny models that `tests.na` uses, one for each format of weights. Their weights are random, so they only say nonsense, but
 # llama.cpp has to say the same nonsense. CONTRIBUTING.md says how to use this.
+import collections
+import math
 import random
 import struct
 import sys
@@ -7,6 +9,8 @@ import sys
 HEADS, SHARED, LAYERS = 4, 2, 2
 # For layers that keep a state.
 STATE, PARTS = 16, 4
+# For gpt-oss, whose heads are wider than their part of a word.
+EXPERTS, ASKED, EACH, WINDOW = 6, 3, 32, 12
 
 
 def text(s):
@@ -23,6 +27,10 @@ def fact(name, kind, value):
         return text(name) + struct.pack("<IIQ", 9, 5, len(value)) + struct.pack(f"<{len(value)}i", *value)
     code, letter = {"int": (4, "I"), "number": (6, "f"), "bool": (7, "?")}[kind]
     return text(name) + struct.pack("<I" + letter, code, value)
+
+
+# What the 16 values of four bits stand for.
+MXFP4 = [s * x for s in (1, -1) for x in (0, 0.5, 1, 1.5, 2, 3, 4, 6)]
 
 
 def half(x):
@@ -66,6 +74,11 @@ def pack(kind, row):
         if kind == "q8_0":
             scale = abs(most) / 127
             out += struct.pack("<e32b", scale, *(max(-127, min(127, round(x / scale))) for x in block))
+        elif kind == "mxfp4":
+            # The largest number is 6 times the scale.
+            power = math.ceil(math.log2(abs(most) / 6)) + 127
+            n = [min(range(16), key=lambda k: abs(MXFP4[k] * 2.0 ** (power - 127) - x)) for x in block]
+            out += struct.pack("<17B", power, *(n[i] | n[i + 16] << 4 for i in range(16)))
         elif kind == "q5_0":
             scale = most / -16
             n = [max(0, min(31, int(x / scale + 16.5))) for x in block]
@@ -78,8 +91,26 @@ def pack(kind, row):
     return out
 
 
+# Joins the neighbours that a text has most often, so that other cuts between its words would give other tokens.
+def merges_of(parts, count):
+    out = []
+    while len(out) < count:
+        pairs = collections.Counter(zip(parts, parts[1:]))
+        a, b = max(pairs, key=lambda p: (pairs[p], p))
+        out.append(a + " " + b)
+        joined = []
+        for part in parts:
+            if joined and joined[-1] == a and part == b:
+                joined[-1] = a + b
+            else:
+                joined.append(part)
+        parts = joined
+    return out
+
+
 def model(path, arch, cut, kind, tied):
     hybrid = arch == "granitehybrid"
+    oss = arch == "gpt-oss"
     # Weights with 256 together need a wider model, and files with them mix formats.
     WIDTH, INNER = (256, 512) if kind == "q4_K" else (64, 96)
     rnd = random.Random(arch + kind)
@@ -91,22 +122,34 @@ def model(path, arch, cut, kind, tied):
         else:
             signs.append(chr(b))
     merges = ["Ġ t", "Ġt h", "Ġth e", "a n", "Ġ c", "Ġc a", "Ġca t", "l l", "Ä ĩ", "h Ãł"]
+    if oss:
+        with open(sys.argv[1] + "/long.txt", "rb") as f:
+            merges = merges_of([signs[b] for b in f.read()], 300)
     tokens = signs + [m.replace(" ", "") for m in merges]
-    kinds = [1] * len(tokens) + [3] * 3
-    tokens += ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+    special = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+    if oss:
+        special = ["<|startoftext|>", "<|endoftext|>", "<|constrain|>", "<|channel|>", "<|start|>", "<|end|>", "<|message|>", "<|call|>", "<|return|>"]
+    kinds = [1] * len(tokens) + [3] * len(special)
+    tokens += special
     layers = 3 if hybrid else LAYERS
     facts = [
         fact("general.architecture", "text", arch), fact("general.name", "text", f"tiny {arch} {kind}"),
-        fact(arch + ".block_count", "int", layers), fact(arch + ".context_length", "int", 256),
+        fact(arch + ".block_count", "int", layers), fact(arch + ".context_length", "int", 1024 if oss else 256),
         fact(arch + ".embedding_length", "int", WIDTH), fact(arch + ".feed_forward_length", "int", INNER),
         fact(arch + ".attention.head_count", "int", HEADS), fact(arch + ".attention.head_count_kv", *(("ints", [0, SHARED, 0]) if hybrid else ("int", SHARED))),
-        fact(arch + ".rope.freq_base", "number", 10000.0), fact(arch + ".attention.layer_norm_rms_epsilon", "number", 1e-5),
+        fact(arch + ".rope.freq_base", "number", 150000.0 if oss else 10000.0), fact(arch + ".attention.layer_norm_rms_epsilon", "number", 1e-5),
         fact("tokenizer.ggml.model", "text", "gpt2"), fact("tokenizer.ggml.pre", "text", cut),
         fact("tokenizer.ggml.tokens", "texts", tokens), fact("tokenizer.ggml.token_type", "ints", kinds),
         fact("tokenizer.ggml.merges", "texts", merges), fact("tokenizer.ggml.eos_token_id", "int", len(tokens) - 1),
         fact("tokenizer.ggml.add_bos_token", "bool", False),
-        fact("tokenizer.chat_template", "text", "<|im_start|>"),
+        fact("tokenizer.chat_template", "text", "<|start|><|channel|>" if oss else "<|im_start|>"),
     ]
+    if oss:
+        facts += [fact(f"{arch}.{n}", "int", x) for n, x in [
+            ("attention.key_length", EACH), ("attention.value_length", EACH), ("attention.sliding_window", WINDOW), ("expert_count", EXPERTS),
+            ("expert_used_count", ASKED), ("expert_feed_forward_length", INNER), ("rope.scaling.original_context_length", 64)]]
+        facts += [fact(f"{arch}.rope.scaling.{n}", "number", x) for n, x in [("factor", 32.0), ("yarn_beta_fast", 32.0), ("yarn_beta_slow", 1.0)]]
+        facts.append(fact(arch + ".rope.scaling.type", "text", "yarn"))
     if hybrid:
         facts += [fact(f"{arch}.{n}", "number", x) for n, x in [
             ("attention.scale", 0.1), ("embedding_scale", 12.0), ("residual_scale", 0.246), ("logit_scale", 3.0)]]
@@ -127,6 +170,19 @@ def model(path, arch, cut, kind, tied):
         else:
             look = [("attn_q", WIDTH, WIDTH, kind), ("attn_k", WIDTH, each, kind), ("attn_v", WIDTH, each, kind),
                     ("attn_output", WIDTH, WIDTH, kind)]
+        if oss:
+            wide, less = HEADS * EACH, SHARED * EACH
+            # As in the real file, only the experts have 4 bits.
+            other = "q8_0" if kind == "mxfp4" else kind
+            tables += [(f"blk.{i}.{n}.weight", a, b, k) for n, a, b, k in [
+                ("attn_norm", WIDTH, 0, "f32"), ("attn_q", WIDTH, wide, other), ("attn_k", WIDTH, less, other), ("attn_v", WIDTH, less, other),
+                ("attn_output", wide, WIDTH, other), ("attn_sinks", HEADS, 0, "f32"), ("post_attention_norm", WIDTH, 0, "f32"),
+                ("ffn_gate_inp", WIDTH, EXPERTS, "f32"), ("ffn_gate_exps", WIDTH, (INNER, EXPERTS), kind),
+                ("ffn_up_exps", WIDTH, (INNER, EXPERTS), kind), ("ffn_down_exps", INNER, (WIDTH, EXPERTS), kind)]]
+            tables += [(f"blk.{i}.{n}.bias", a, b, "f32") for n, a, b in [
+                ("attn_q", wide, 0), ("attn_k", less, 0), ("attn_v", less, 0), ("attn_output", WIDTH, 0), ("ffn_gate_inp", EXPERTS, 0),
+                ("ffn_gate_exps", INNER, EXPERTS), ("ffn_up_exps", INNER, EXPERTS), ("ffn_down_exps", WIDTH, EXPERTS)]]
+            continue
         tables += [(f"blk.{i}.{n}.weight", a, b, k) for n, a, b, k in [("attn_norm", WIDTH, 0, "f32")] + look + [
             ("ffn_norm", WIDTH, 0, "f32"), ("ffn_gate", WIDTH, INNER, kind),
             ("ffn_up", WIDTH, INNER, kind), ("ffn_down", INNER, WIDTH, kind)]]
@@ -138,12 +194,15 @@ def model(path, arch, cut, kind, tied):
             how = "q6_K"
         if how == "q4_K" and "attn_q" in name:
             how = "q5_0"
+        if how == "mxfp4" and "exps" not in name:
+            how = "q8_0"
         data += bytes(-len(data) % 32)
-        sizes = [columns, rows] if rows else [columns]
-        head += text(name) + struct.pack(f"<I{len(sizes)}QIQ", len(sizes), *sizes, {"f32": 0, "f16": 1, "q4_0": 2, "q5_0": 6, "q8_0": 8, "q4_K": 12, "q6_K": 14}[how], len(data))
+        sizes = [columns, *rows] if isinstance(rows, tuple) else [columns, rows] if rows else [columns]
+        rows = math.prod(sizes[1:])
+        head += text(name) + struct.pack(f"<I{len(sizes)}QIQ", len(sizes), *sizes, {"f32": 0, "f16": 1, "q4_0": 2, "q5_0": 6, "q8_0": 8, "q4_K": 12, "q6_K": 14, "mxfp4": 39}[how], len(data))
         # A state has to fade, so what says how fast is below 0.
         middle, wide = (1.0, 0.2) if "norm" in name else (-1.0, 0.2) if "ssm_a" in name else (0.0, 0.2)
-        for _ in range(max(rows, 1)):
+        for _ in range(rows):
             data += pack(how, [rnd.gauss(middle, wide) for _ in range(columns)])
     out = b"GGUF" + struct.pack("<IQQ", 3, len(tables), len(facts)) + b"".join(facts) + head
     with open(path, "wb") as f:
@@ -157,3 +216,5 @@ model(sys.argv[1] + "/q4_0.gguf", "llama", "smollm", "q4_0", False)
 model(sys.argv[1] + "/hybrid.gguf", "granitehybrid", "dbrx", "f32", True)
 model(sys.argv[1] + "/hybrid-q8_0.gguf", "granitehybrid", "dbrx", "q8_0", True)
 model(sys.argv[1] + "/q4_k_m.gguf", "llama", "smollm", "q4_K", False)
+model(sys.argv[1] + "/experts.gguf", "gpt-oss", "gpt-4o", "f16", False)
+model(sys.argv[1] + "/experts-mxfp4.gguf", "gpt-oss", "gpt-4o", "mxfp4", False)

@@ -1,0 +1,181 @@
+# The math for the format `mxfp4`, in which gpt-oss comes. 32 weights have a byte for their scale, which is a power of 2, and then 4 bits each, in the
+# order of `q4_0`. The highest of these bits is the sign, and the others stand for 0, 1, 2, 3, 4, 6, 8 and 12, so the processor can't multiply them as they are.
+#
+# So they become bytes from 4 to 28 first, which are 16 too large, in room that stays in the fastest cache. That works on four weights in each whole
+# number with 32 bits. `less` of the words, which is 8 times their sum, takes the 16 away again.
+use cpu
+use formats
+
+# Some rows as they are used: the weights from the low and from the high halves of the bytes, and the scales. `mixed` has rows that take turns before
+# they come apart, as `mix_q4` in `cpu.na` explains.
+record Halves mixed:bytes low:bytes high:bytes scales:[number]
+
+# Room for so many bytes of weights. The processor only writes several numbers together when there is some more behind them.
+fn new_halves(size: int, scales: int) -> Halves
+  return Halves(mixed=bytes(size + 64), low=bytes(size + 64), high=bytes(size + 64), scales=filled(scales, 0.0))
+
+# Some rows for all words, as `dot_rows` in `cpu.na` does it.
+fn mx_rows(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
+  if work.words <= few_words
+    few_words_mx(work, file, from, rows, groups, out)
+  else
+    many_words_mx(work, file, from, rows, groups, out)
+
+# Four rows together for one word, and each row with four words.
+fn few_words_mx(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
+  let blocks = work.columns // 32
+  let h = new_halves(4 * work.size, 4 * blocks)
+  let sums = filled(4, 0.0)
+  let first = 0
+  while first < rows
+    let many = min(4, rows - first)
+    read_halves(file, from + first * work.size, many, blocks, h)
+    for group in 0..whole_groups(work.words) // group_of_words
+      let g = groups[group]
+      for r in 0..many
+        for i in 0..4
+          sums[i] = 0.0
+        row_four_mx(h.low, h.high, h.scales, r, g.packed, g.scales, g.less, blocks, sums)
+        for i in 0..4
+          out[(group * group_of_words + i) * rows + first + r] = sums[i]
+    if work.words == 1
+      let g = groups[0]
+      for i in 0..4
+        sums[i] = 0.0
+      # Rows that aren't there give something too, and nobody looks at it.
+      four_rows_mx(h.low, h.high, h.scales, g.packed, g.scales, g.less, blocks, sums)
+      for r in 0..many
+        out[first + r] = sums[r]
+    first += many
+
+# Eight rows that take turns, as in `many_words_packed` in `cpu.na`.
+fn many_words_mx(work: Work, file: bytes, from: int, rows: int, groups: [Group], out: [number])
+  let blocks = work.columns // 32
+  let most = min(blocks, piece // 256)
+  let h = new_halves(most * 128, most * rows_together)
+  let sums: [Kept] = []
+  for group in 0..work.words // group_of_words
+    push(sums, Kept(numbers=filled(32, 0.0)))
+  let first = 0
+  while first < rows
+    let many = min(rows_together, rows - first)
+    for s in sums
+      for i in 0..32
+        s.numbers[i] = 0.0
+    let done = 0
+    while done < blocks
+      let some = min(most, blocks - done)
+      mix_mx(file, from + first * work.size + done * 17, work.size, many, some, h)
+      low_halves(h.mixed, 0, some * 32, h.low)
+      high_halves(h.mixed, 0, some * 32, h.high)
+      for group in 0..length(sums)
+        four_mx(h.low, h.high, h.scales, groups[group].packed, groups[group].scales, groups[group].less, done * group_of_words, some, sums[group].numbers)
+      done += some
+    for group in 0..length(sums)
+      for i in 0..group_of_words
+        let to = (group * group_of_words + i) * rows + first
+        for r in 0..many
+          out[to + r] = sums[group].numbers[i * 8 + r]
+    first += many
+
+# Up to four rows that follow each other. The scales of a block of all four come before those of the next block. The bytes of the scales go along with the
+# weights, and nobody looks at what comes out of them.
+fn read_halves(raw: bytes, at: int, rows: int, blocks: int, h: Halves)
+  for r in 0..rows
+    for b in 0..blocks
+      h.scales[b * 4 + r] = scale_of_mx(get_byte(raw, at + (r * blocks + b) * 17))
+  let size = rows * blocks * 17
+  low_halves(raw, at, size // 4, h.low)
+  high_halves(raw, at, size // 4, h.high)
+  # Up to three bytes are left.
+  for i in size // 4 * 4..size
+    let two = get_byte(raw, at + i)
+    put_byte(h.low, i, weight_mx(bit_and(two, 15)))
+    put_byte(h.high, i, weight_mx(shift_right(two, 4)))
+
+# Half of the power of 2, because the numbers that the bits stand for are twice what they are in the format.
+fn scale_of_mx(power: int) -> number
+  return number(number64_of_bits(shift_left(power + 895, 52)))
+
+fn weight_mx(four: int) -> int
+  let m = bit_and(four, 7)
+  let v = m + shift_right(m, 2) * bit_and(m, 3) + shift_right(m + 1, 3) * 2
+  if four > 7
+    return 16 - v
+  return 16 + v
+
+# What `weight_mx` does, for the low half of four bytes at once, and then for the high one. The constants have 1, 2, 3, 7 or 16 in each byte.
+# `large` is 3 in each byte where `m` is 4 or more.
+fn low_halves(raw: bytes, at: int, count: int, out: bytes)
+  for i in 0..count
+    let c = get_int32(raw, at + i * 4)
+    let m = bit_and(c, 117901063)
+    let large = bit_and(shift_right(c, 2), 16843009)
+    let v = m + bit_and(c, large + shift_left(large, 1)) + bit_and(shift_right(m + 16843009, 2), 33686018)
+    let s = bit_and(shift_right(c, 3), 16843009)
+    put_int32(out, i * 4, bit_xor(v + 269488144, shift_left(s, 5) - s) + s)
+
+fn high_halves(raw: bytes, at: int, count: int, out: bytes)
+  for i in 0..count
+    let c = shift_right(get_int32(raw, at + i * 4), 4)
+    let m = bit_and(c, 117901063)
+    let large = bit_and(shift_right(c, 2), 16843009)
+    let v = m + bit_and(c, large + shift_left(large, 1)) + bit_and(shift_right(m + 16843009, 2), 33686018)
+    let s = bit_and(shift_right(c, 3), 16843009)
+    put_int32(out, i * 4, bit_xor(v + 269488144, shift_left(s, 5) - s) + s)
+
+# When there are fewer than eight rows, the last one is there again.
+fn mix_mx(raw: bytes, from: int, size: int, rows: int, blocks: int, h: Halves)
+  let mixed = h.mixed
+  let scales = h.scales
+  for j in 0..8
+    let row = from + min(j, rows - 1) * size
+    for b in 0..blocks
+      let at = row + b * 17
+      let to = b * 128 + j * 4
+      scales[b * 8 + j] = scale_of_mx(get_byte(raw, at))
+      put_int32(mixed, to, get_int32(raw, at + 1))
+      put_int32(mixed, to + 32, get_int32(raw, at + 5))
+      put_int32(mixed, to + 64, get_int32(raw, at + 9))
+      put_int32(mixed, to + 96, get_int32(raw, at + 13))
+
+# These are written for the processor, as the loops in `cpu.na`. First eight mixed rows with four words.
+fn four_mx(low: bytes, high: bytes, sizes: [number], packed: bytes, scales: [number], less: [number], packed_at: int, blocks: int, sums: [number])
+  let first = packed_at * 32
+  for b in 0..blocks
+    for t in 0..4
+      let by = scales[packed_at + b * 4 + t]
+      let more = less[packed_at + b * 4 + t] * 2.0
+      let token = first + b * 128 + t * 32
+      for j in 0..8
+        let sum = 0
+        for i in 0..4
+          let a = b * 128 + i * 32 + j * 4
+          let c = token + i * 4
+          sum += bit_and(get_byte(low, a), 31) * (bit_xor(get_byte(packed, c), 128) - 128) + bit_and(get_byte(low, a + 1), 31) * (bit_xor(get_byte(packed, c + 1), 128) - 128) + bit_and(get_byte(low, a + 2), 31) * (bit_xor(get_byte(packed, c + 2), 128) - 128) + bit_and(get_byte(low, a + 3), 31) * (bit_xor(get_byte(packed, c + 3), 128) - 128)
+          sum += bit_and(get_byte(high, a), 31) * (bit_xor(get_byte(packed, c + 16), 128) - 128) + bit_and(get_byte(high, a + 1), 31) * (bit_xor(get_byte(packed, c + 17), 128) - 128) + bit_and(get_byte(high, a + 2), 31) * (bit_xor(get_byte(packed, c + 18), 128) - 128) + bit_and(get_byte(high, a + 3), 31) * (bit_xor(get_byte(packed, c + 19), 128) - 128)
+        sums[t * 8 + j] = multiply_add(sizes[b * 8 + j] * by, number(sum) - more, sums[t * 8 + j])
+
+# Four rows behind each other with one word, and then the row `from` of them with four words.
+fn four_rows_mx(low: bytes, high: bytes, sizes: [number], packed: bytes, scales: [number], less: [number], blocks: int, sums: [number])
+  let wide = blocks * 17
+  for b in 0..blocks
+    let at = b * 17 + 1
+    for t in 0..4
+      let row = at + t * wide
+      let sum = 0
+      for i in 0..16
+        sum += bit_and(get_byte(low, row + i), 31) * (bit_xor(get_byte(packed, b * 32 + i), 128) - 128) + bit_and(get_byte(high, row + i), 31) * (bit_xor(get_byte(packed, b * 32 + 16 + i), 128) - 128)
+      sums[t] = multiply_add(sizes[b * 4 + t] * scales[b], number(sum) - less[b] * 2.0, sums[t])
+
+fn row_four_mx(low: bytes, high: bytes, sizes: [number], from: int, packed: bytes, scales: [number], less: [number], blocks: int, sums: [number])
+  let first = from * blocks * 17 + 1
+  for b in 0..blocks
+    let at = first + b * 17
+    let size = sizes[b * 4 + from]
+    for t in 0..4
+      let word = b * 128 + t * 32
+      let sum = 0
+      for i in 0..16
+        sum += bit_and(get_byte(low, at + i), 31) * (bit_xor(get_byte(packed, word + i), 128) - 128) + bit_and(get_byte(high, at + i), 31) * (bit_xor(get_byte(packed, word + 16 + i), 128) - 128)
+      sums[t] = multiply_add(size * scales[b * 4 + t], number(sum) - less[b * 4 + t] * 2.0, sums[t])

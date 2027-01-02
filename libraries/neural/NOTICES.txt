@@ -1,5 +1,5 @@
-Part of noira-neural comes from others. libraries/neural/letters.txt says which characters are letters and which are numbers. It was made
-from the Unicode Character Database 15.1.
+Part of noira-neural comes from others. libraries/neural/letters.txt says which characters are letters, numbers, capital letters, small ones and
+marks. It was made from the Unicode Character Database 15.1.
 
 UNICODE LICENSE V3
 

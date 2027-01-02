@@ -5,14 +5,16 @@
 # whole number times the scale. With 4 bits, 8 is taken away first. The first 16 are in the low halves of the bytes, and
 # the others in the high halves. `q5_0` has a fifth bit for each weight in front of those.
 #
-# `q4_k` and `q6_k` keep 256 weights together, and `eights.na` explains them. Files named Q4_K_M use both.
+# `q4_k` and `q6_k` keep 256 weights together, and `eights.na` explains them. Files named Q4_K_M use both. `mx.na` explains `mxfp4`.
 use eights
+use mx
 use cpu
 
-enum Format f32 f16 q8_0 q5_0 q4_0 q6_k q4_k
+enum Format f32 f16 q8_0 q5_0 q4_0 q6_k q4_k mxfp4
 
-# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file.
-record Table name="" format=Format.f32 columns=0 rows=0 row_bytes=0 at=0
+# A table with weights in the file. A row has `columns` weights, and `at` is the place of the first one in the file. In files, several tables of the same
+# size can follow each other as the `sheets` of one.
+record Table name="" format=Format.f32 columns=0 rows=0 sheets=1 row_bytes=0 at=0
 
 # The number that GGUF has for a format.
 fn format_of(kind: int) -> Format or mistake
@@ -30,14 +32,16 @@ fn format_of(kind: int) -> Format or mistake
     return Format.q6_k
   if kind == 8
     return Format.q8_0
-  fail f"number {kind}. These work: F32, F16, Q8_0, Q5_0, Q4_0, Q6_K and Q4_K."
+  if kind == 39
+    return Format.mxfp4
+  fail f"number {kind}. These work: F32, F16, Q8_0, Q5_0, Q4_0, Q6_K, Q4_K and MXFP4."
 
 # How many weights belong together.
 fn block_of(format: Format) -> int
   match format
     Format.f32, Format.f16
       return 1
-    Format.q8_0, Format.q5_0, Format.q4_0
+    Format.q8_0, Format.q5_0, Format.q4_0, Format.mxfp4
       return 32
     Format.q6_k, Format.q4_k
       return 256
@@ -58,6 +62,8 @@ fn block_bytes(format: Format) -> int
       return 210
     Format.q4_k
       return 144
+    Format.mxfp4
+      return 17
 
 # The nearest number above 0 that fits into 16 bits, for those that aren't too large for it.
 fn with_16_bits(x: number) -> number
@@ -120,6 +126,14 @@ fn unpack(format: Format, raw: bytes, at: int, count: int, out: [number])
             two = shift_right(two, 4)
           let at_size = i // 32 * 32
           out[b * 256 + i] = e.steps[0] * e.sizes[at_size] * number(bit_and(two, 15)) - e.least_steps[0] * e.least[at_size]
+    Format.mxfp4
+      let blocks = count // 32
+      let h = new_halves(blocks * 17, blocks * 4)
+      read_halves(raw, at, 1, blocks, h)
+      for b in 0..blocks
+        for i in 0..16
+          out[b * 32 + i] = h.scales[b * 4] * number(get_byte(h.low, b * 17 + 1 + i) - 16)
+          out[b * 32 + 16 + i] = h.scales[b * 4] * number(get_byte(h.high, b * 17 + 1 + i) - 16)
 
 fn half(bits: int) -> number
   let raw = bytes(2)
@@ -152,10 +166,18 @@ fn test_unpack()
   expect(out[0] == 3.5)
   expect(out[16] == 0.5)
   expect(out[1] == -4.0)
+  # Each number of `mxfp4` once, with a scale of 2.
+  put_byte(raw, 0, 128)
+  for i in 0..16
+    put_byte(raw, 1 + i, i * 17)
+  unpack(Format.mxfp4, raw, 0, 32, out)
+  let right = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0]
+  expect(slice(out, 0, 16) == right)
+  expect(slice(out, 16, 32) == right)
 
 # A row as numbers and a multiplication read the same weights. Each word has a single 1, so it gets one weight of every row.
 fn test_unpack_and_multiply()
-  for format in [Format.q8_0, Format.q5_0, Format.q4_0, Format.q6_k, Format.q4_k]
+  for format in [Format.q8_0, Format.q5_0, Format.q4_0, Format.q6_k, Format.q4_k, Format.mxfp4]
     let size = 256 // block_of(format) * block_bytes(format)
     let rows = 11
     let raw = bytes(size * rows)

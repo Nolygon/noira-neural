@@ -53,7 +53,7 @@ fn read_head(g: Gguf) -> bool or mistake
   let from = (g.at + step - 1) // step * step
   for name, t in g.tables
     let left = length(g.file) - from - t.at
-    if t.at % step != 0 or t.at > length(g.file) or left < 0 or t.rows > left // t.row_bytes
+    if t.at % step != 0 or t.at > length(g.file) or left < 0 or t.rows * t.sheets > left // t.row_bytes
       fail f"`{name}` isn't in it completely. Is the download finished?"
     t.at += from
   return true
@@ -165,8 +165,8 @@ fn read_table(g: Gguf) -> bool or mistake
     sizes[i] = long_at(g.file, g.at + i * 8)
     if sizes[i] < 1 or sizes[i] > 2147483647
       fail f"`{name}` is damaged."
-  if sizes[2] != 1 or sizes[3] != 1
-    fail f"`{name}` has more than two directions, which doesn't work yet."
+  if sizes[3] != 1
+    fail f"`{name}` has more than three directions, which doesn't work yet."
   g.at += count * 8
   let kind = get_int32(g.file, g.at)
   let at = long_at(g.file, g.at + 4)
@@ -177,7 +177,7 @@ fn read_table(g: Gguf) -> bool or mistake
     fail f"`{name}` has weights in a format that doesn't work yet: {problem.message}"
   if sizes[0] % block_of(format) != 0
     fail f"`{name}` is damaged."
-  g.tables[name] = Table(name=name, format=format, columns=sizes[0], rows=sizes[1], row_bytes=sizes[0] // block_of(format) * block_bytes(format), at=at)
+  g.tables[name] = Table(name=name, format=format, columns=sizes[0], rows=sizes[1], sheets=sizes[2], row_bytes=sizes[0] // block_of(format) * block_bytes(format), at=at)
   return true
 
 # All texts of a series, such as the words that a model knows.

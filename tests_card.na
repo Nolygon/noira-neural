@@ -63,8 +63,9 @@ fn test_answer_on_card()
   expect(answers[0] == answers[1])
 
 fn test_card_refuses()
-  let model = try neural.open_model("tests/hybrid.gguf")
-  neural.use_card(model, neural.new_talk(model, 0)) else problem
-    expect(contains(problem.message, "keep a state"))
-    return
-  expect(false)
+  for name, why in {"hybrid": "keep a state", "experts": "several experts"}
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let said = ""
+    neural.use_card(model, neural.new_talk(model, 0)) else problem
+      said = problem.message
+    expect(contains(said, why))

@@ -2,7 +2,7 @@
 # the text is cut into words, each word begins as single bytes, and then the two neighbours that the model's list of merges
 # names first become one, again and again, until none are left.
 #
-# How text is cut into words differs a little between models. `cut` knows the ways of Qwen 2, of Llama 3 and of SmolLM.
+# How text is cut into words differs a little between models. `cut` knows the ways of Qwen 2, of Llama 3, of SmolLM and of GPT-4o.
 use gguf
 use neural
 
@@ -27,8 +27,10 @@ fn read_tokens(g: Gguf, m: Model) or mistake
     m.cut = Cut.smollm
   else if way == "dbrx"
     m.cut = Cut.llama3
+  else if way == "gpt-4o"
+    m.cut = Cut.gpt4o
   else
-    fail f"its way to cut text into words doesn't work yet: `{way}`. `qwen2`, `smollm` and `dbrx` do."
+    fail f"its way to cut text into words doesn't work yet: `{way}`. `qwen2`, `smollm`, `dbrx` and `gpt-4o` do."
   for i, name in m.names
     if not contains(m.ids, name)
       m.ids[name] = i
@@ -41,6 +43,9 @@ fn read_tokens(g: Gguf, m: Model) or mistake
   let rows = lines(embed("letters.txt"))
   m.letters = ends_of(rows[0])
   m.digits = ends_of(rows[1])
+  m.capitals = ends_of(rows[2])
+  m.smalls = ends_of(rows[3])
+  m.marks = ends_of(rows[4])
 
 # The bytes that can be seen stand for themselves, and the others for the letters from number 256 on.
 fn add_signs(m: Model)
@@ -59,7 +64,8 @@ fn letter_of(code: int) -> text
     return from_bytes([code])
   return from_bytes([192 + code // 64, 128 + code % 64])
 
-# `letters.txt` says how many characters are not letters, then how many are, and so on. This adds them up, so that a character is in when
+# The first line of `letters.txt` says how many characters are not letters, then how many are, and so on. The others do the same for numbers, capital
+# letters, small ones, and marks such as accents that stand alone. This adds them up, so that a character is in when
 # an odd number of these are not above it.
 fn ends_of(row: text) -> [int]
   let out: [int] = []
@@ -147,6 +153,8 @@ fn cut(m: Model, what: text) -> [text]
         end = qwen2_end(signs, at, count, 3)
       Cut.smollm
         end = smollm_end(signs, at, count)
+      Cut.gpt4o
+        end = gpt4o_end(m, signs, at, count)
     push(out, slice(what, signs[at].at, signs[end].at))
     at = end
   return out
@@ -181,6 +189,9 @@ fn short_end(signs: [Sign], at: int, count: int, any_case: bool) -> int
 fn small_letter(code: int) -> int
   if code >= 65 and code <= 90
     return code + 32
+  # The old long s is another way to write an s.
+  if code == 383
+    return 115
   return code
 
 # (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
@@ -196,12 +207,18 @@ fn qwen2_end(signs: [Sign], at: int, count: int, digits: int) -> int
     return min(run_of(signs, at, count, Sort.digit), at + digits)
   if sort != Sort.line_end and at + 1 < count and signs[at + 1].sort == Sort.letter
     return run_of(signs, at + 1, count, Sort.letter)
+  return rest_end(signs, at, count, false)
+
+# What is neither a letter nor a number: ` ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`. With `slashes`, it is `[\r\n/]*`.
+fn rest_end(signs: [Sign], at: int, count: int, slashes: bool) -> int
   let from = at
   if signs[at].code == 32
     from += 1
   let end = run_of(signs, from, count, Sort.other)
   if end > from
-    return run_of(signs, end, count, Sort.line_end)
+    while end < count and (signs[end].sort == Sort.line_end or slashes and signs[end].code == 47)
+      end += 1
+    return end
   end = at
   let line = -1
   while end < count and is_blank(signs[end].sort)
@@ -211,6 +228,67 @@ fn qwen2_end(signs: [Sign], at: int, count: int, digits: int) -> int
   if line >= 0
     return line + 1
   return blanks_end(at, end, count)
+
+# Words end where a capital letter follows a small one. U is `\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}` here, and S is `\p{Ll}\p{Lm}\p{Lo}\p{M}`:
+# [^\r\n\p{L}\p{N}]?[U]*[S]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[U]+[S]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}|
+# and then `rest_end` with slashes.
+fn gpt4o_end(m: Model, signs: [Sign], at: int, count: int) -> int
+  let sort = signs[at].sort
+  if sort == Sort.digit
+    return min(run_of(signs, at, count, Sort.digit), at + 3)
+  let from = at
+  if sort != Sort.letter and sort != Sort.line_end
+    from += 1
+  let end = word_end(m, signs, from, count)
+  # A mark can be in front of a word or a word itself. The first rule is tried both ways before the second one, which only takes capital letters.
+  if from > at and case_of(m, signs[at]) == both_cases and (end == from or case_of(m, signs[end - 1]) == only_capital)
+    end = from
+  else if end == from
+    return rest_end(signs, at, count, true)
+  return short_end(signs, end, count, true)
+
+# Where capital letters and then small ones end. Many letters and all marks count as both. When no small letter follows, the last that counts as
+# both is the end, because the first rule needs one for its `[S]+`.
+fn word_end(m: Model, signs: [Sign], at: int, count: int) -> int
+  let end = at
+  let last = -1
+  while end < count
+    let case = case_of(m, signs[end])
+    if case == both_cases
+      last = end
+    else if case != only_capital
+      break
+    end += 1
+  if end < count and case_of(m, signs[end]) == only_small
+    while end < count and case_of(m, signs[end]) >= only_small
+      end += 1
+    return end
+  if last >= 0
+    return last + 1
+  return end
+
+const no_case = 0
+const only_capital = 1
+const only_small = 2
+const both_cases = 3
+
+fn case_of(m: Model, sign: Sign) -> int
+  let code = sign.code
+  if code < 128
+    if code >= 97 and code <= 122
+      return only_small
+    if code >= 65 and code <= 90
+      return only_capital
+    return no_case
+  if sign.sort == Sort.letter
+    if is_inside(m.capitals, code)
+      return only_capital
+    if is_inside(m.smalls, code)
+      return only_small
+    return both_cases
+  if sign.sort == Sort.other and is_inside(m.marks, code)
+    return both_cases
+  return no_case
 
 # Spaces in front of a word leave the last one to it.
 fn blanks_end(at: int, end: int, count: int) -> int

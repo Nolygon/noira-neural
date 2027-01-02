@@ -13,6 +13,8 @@ record CardTalk card:lem.Card most=1 splits=false parts=0 room=0 now=0 one=0 wor
 
 # Puts a model on the card, with room for `room` tokens.
 fn open_card_talk(m: Model, room: int, most: int, splits: bool) -> CardTalk or mistake
+  if m.asked > 0
+    fail "models that are made of several experts don't run on the graphics card yet."
   for layer in m.layers
     if layer.flow
       fail "models that keep a state don't run on the graphics card yet."

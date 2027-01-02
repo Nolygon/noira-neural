@@ -30,7 +30,7 @@ fn main()
   else
     stop(f"there is no command `{words[0]}`.\n\n{usage()}", 2)
 
-record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper="" card=false
+record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper="" card=false effort="low"
 
 fn usage() -> text
   let out = "usage: noira-neural chat MODEL.gguf \"QUESTION\"       answers. Without a question, it asks for one after the other"
@@ -42,6 +42,7 @@ fn usage() -> text
   out += "\n  --seed 1      another number gives another answer, with --heat"
   out += "\n  --most 256    how many tokens an answer can have"
   out += "\n  --room 2048   how many tokens the whole conversation can have"
+  out += "\n  --effort low  how long a model that thinks does so before it answers: low, medium or high. That counts for --most too"
   out += "\n  --helper SMALL.gguf   a smaller model with the same tokens, which guesses what this one will say. The answer stays the same"
   out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
   out += "\n  --card        lets the graphics card do the work, through Vulkan. Files named Q4_K_M take the least memory there"
@@ -68,6 +69,11 @@ fn options_in(words: [text]) -> Options or mistake
       if i == length(words)
         fail "`--helper` needs a model behind it."
       o.helper = words[i]
+    else if word == "--effort"
+      i += 1
+      if i == length(words)
+        fail "`--effort` needs `low`, `medium` or `high` behind it."
+      o.effort = words[i]
     else if contains(["--heat", "--seed", "--most", "--room"], word)
       i += 1
       if i == length(words)
@@ -126,6 +132,7 @@ fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
   if o.helper != ""
     try neural.help_with(m, talk, o.helper)
   talk.most = o.most
+  talk.effort = o.effort
   let what = o.what
   let asks = what == ""
   if asks and not chats
@@ -141,14 +148,12 @@ fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
       if what == ""
         continue
     let start = clock()
-    let before = talk.used
     if chats
       try neural.ask(m, talk, what)
     else
       try neural.tell(m, talk, what)
       write(what)
     let read = clock() - start
-    let count = talk.used - before
     while neural.next_piece(m, talk)
       write(talk.piece)
       flush()
@@ -157,7 +162,7 @@ fn answer(m: neural.Model, o: Options, chats: bool, opened: int) or mistake
       fail talk.trouble
     if o.speed
       let took = clock() - start - read
-      print_error(f"opened in {opened // 1000} ms. Read {count} tokens at {speed(count, read)} a second, wrote {talk.said} at {speed(talk.said, took)}.")
+      print_error(f"opened in {opened // 1000} ms. Read {talk.read} tokens at {speed(talk.read, read)} a second, wrote {talk.said} at {speed(talk.said, took)}.")
     if not asks
       return
 

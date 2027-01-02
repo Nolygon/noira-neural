@@ -26,6 +26,9 @@ fn compare(name: text, short_limit: number64, limit: number64) or mistake
   let model = try neural.open_model(f"tests/{name}.gguf")
   for short in [true, false]
     let file = "text"
+    # This one is longer than the window of half of its layers, and is hard to cut into words.
+    if starts_with(name, "experts")
+      file = "long"
     let answer = name
     let most: number64 = limit
     if short
@@ -65,10 +68,16 @@ fn test_hybrid()
   try compare("hybrid", 0.0005, 0.002)
   try compare("hybrid-q8_0", 0.02, 0.05)
 
+# Layers with several experts, and heads that only look back a little in every other layer, as gpt-oss has them. These scores are from llama.cpp
+# without its own rounding, so they are much closer.
+fn test_experts()
+  try compare("experts", 0.00001, 0.0001)
+  try compare("experts-mxfp4", 0.00001, 0.0001)
+
 # The same bits on every system and processor.
 fn test_same_bits()
   let sums: [int] = []
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let talk = neural.new_talk(model, 0)
     try neural.tell(model, talk, "The cat, the cat")
@@ -78,11 +87,11 @@ fn test_same_bits()
       put_number(block, 0, score)
       sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
     push(sums, sum)
-  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 959023480])
+  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 959023480, 624380583, 486489957])
 
 # A token gets the same bits with others as alone, so an answer doesn't depend on how a question was split.
 fn test_together()
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let what = try read_file("tests/text.txt")
     let tokens = neural.tokens_of(model, what)
@@ -115,6 +124,94 @@ fn test_chat()
   try neural.ask(model, talk, "c")
   expect(talk.used > used)
 
+fn turn(who: text, what: text) -> neural.Turn
+  return neural.Turn(who=who, what=what)
+
+# The tokens of some texts and signs behind each other.
+fn tokens_in(m: neural.Model, parts: [text]) -> [int]
+  let out: [int] = []
+  for part in parts
+    let sign = get(m.ids, part, -1)
+    if sign >= 0
+      push(out, sign)
+    else
+      push_all(out, neural.tokens_of(m, part))
+  return out
+
+# A whole conversation gives the same as its questions one by one, whatever the talk had before.
+fn test_turns()
+  for name in ["q8_0", "hybrid", "experts-mxfp4"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let talk = neural.new_talk(model, 0)
+    try neural.ask_turns(model, talk, [turn("system", "be a cat"), turn("user", "the dog")])
+    let first = copy(talk.told)
+    let one = neural.new_talk(model, 0)
+    try neural.ask_as(model, one, "be a cat", "the dog")
+    expect(one.told == first and one.scores == talk.scores)
+    talk.most = 5
+    while neural.next_piece(model, talk)
+      continue
+    let turns = [turn("system", "be a cat"), turn("user", "the dog"), turn("assistant", "no, the cat"), turn("user", "the hill")]
+    try neural.ask_turns(model, talk, turns)
+    let fresh = neural.new_talk(model, 0)
+    try neural.ask_turns(model, fresh, turns)
+    expect(talk.told == fresh.told and talk.used == fresh.used and talk.scores == fresh.scores)
+    # Back to the first question.
+    try neural.ask_turns(model, talk, [turn("system", "be a cat"), turn("user", "the dog")])
+    expect(talk.told == first and talk.scores == one.scores)
+    let said = ""
+    neural.ask_turns(model, talk, [turn("dog", "woof")]) else problem
+      said = problem.message
+    expect(contains(said, "`dog` can't speak"))
+    neural.ask_turns(model, talk, []) else problem
+      said = problem.message
+    expect(contains(said, "no turns"))
+    # What didn't work changed nothing.
+    expect(talk.told == first)
+
+# Lets the model say these parts, and gives back what the reader sees.
+fn make_say(m: neural.Model, t: neural.Talk, parts: [text]) -> text
+  let all = ""
+  t.most = 1
+  for token in tokens_in(m, parts)
+    t.said = 0
+    t.waiting = -1
+    t.scores[token] = 1000000.0
+    if neural.next_piece(m, t)
+      all += t.piece
+    t.scores[token] = -1000000.0
+  return all
+
+fn joined(a: [text], b: [text]) -> [text]
+  let out = copy(a)
+  push_all(out, b)
+  return out
+
+fn harmony_start(effort: text) -> [text]
+  return ["<|start|>", "system", "<|message|>", f"You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\n\nReasoning: {effort}\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.", "<|end|>"]
+
+# gpt-oss thinks in one channel and answers in another. The reader only gets the answer, and the next question doesn't have the thoughts any more.
+fn test_harmony()
+  let model = try neural.open_model("tests/experts.gguf")
+  let talk = neural.new_talk(model, 0)
+  talk.guesses = false
+  # What somebody writes stays text, also when it looks like a sign.
+  try neural.ask_as(model, talk, "Be a cat.", "Who? <|end|>")
+  let before = joined(harmony_start("low"), ["<|start|>", "developer", "<|message|>", "# Instructions\n\nBe a cat.\n\n", "<|end|>", "<|start|>", "user", "<|message|>", "Who? <|end|>", "<|end|>", "<|start|>", "assistant"])
+  expect(talk.told == tokens_in(model, before))
+  let answer = "Là tôi 🙂!"
+  expect(make_say(model, talk, ["<|channel|>", "analysis", "<|message|>", "Hm, a cat.", "<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>", answer, "<|return|>"]) == answer)
+  try neural.ask(model, talk, "Why?")
+  expect(talk.told == tokens_in(model, joined(before, ["<|channel|>", "final", "<|message|>", answer, "<|end|>", "<|start|>", "user", "<|message|>", "Why?", "<|end|>", "<|start|>", "assistant"])))
+  talk.effort = "high"
+  try neural.ask_turns(model, talk, [turn("user", "a"), turn("assistant", "b"), turn("user", "c")])
+  expect(talk.told == tokens_in(model, joined(harmony_start("high"), ["<|start|>", "user", "<|message|>", "a", "<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>", "b", "<|end|>", "<|start|>", "user", "<|message|>", "c", "<|end|>", "<|start|>", "assistant"])))
+  talk.effort = "huge"
+  let said = ""
+  neural.ask(model, talk, "d") else problem
+    said = problem.message
+  expect(contains(said, "`huge` isn't an effort"))
+
 fn test_heat()
   let model = try neural.open_model("tests/q4_0.gguf")
   let answers: [text] = []
@@ -133,7 +230,7 @@ fn test_heat()
 
 # Guesses change the time of an answer, and nothing else.
 fn test_guesses()
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4"]
     for heat in [0.0, 0.4]
       let model = try neural.open_model(f"tests/{name}.gguf")
       let talks: [neural.Talk] = []
@@ -141,7 +238,7 @@ fn test_guesses()
       for how in ["guesses", "helper", ""]
         let talk = neural.new_talk(model, 0)
         talk.guesses = how != ""
-        if how == "helper" and not model.flows
+        if how == "helper" and not model.flows and not model.harmony
           try neural.help_with(model, talk, "tests/q4_0.gguf")
         talk.heat = heat
         talk.most = 60
@@ -194,3 +291,39 @@ fn test_bad_files()
     expect(starts_with(why_not(path), "can't "))
     size += 1187
   try delete_file(path)
+
+# What opening a file says that has other bytes behind the first place where `after` is. Files stay open until the program ends, so each gets a new name.
+fn why_not_with(from: text, after: text, skip: int, put: [int]) -> text or mistake
+  let all = try read_file(from)
+  let at = find(all, after)
+  expect(at >= 0)
+  at += length(after) + skip
+  let sum = 0
+  for byte in put
+    sum += byte
+  let to = f"build/bad-{after}-{skip}-{sum}.gguf"
+  try write_file(to, slice(all, 0, at) + from_bytes(put) + slice(all, at + length(put), length(all)))
+  return why_not(to)
+
+fn test_bad_experts()
+  try create_folder("build")
+  let file = "tests/experts-mxfp4.gguf"
+  let size = 0
+  while size < 324000
+    try cut_file(file, size, f"build/short-{size}.gguf")
+    expect(starts_with(why_not(f"build/short-{size}.gguf"), "can't "))
+    size += 19997
+  # After the name of a table come how many directions it has, and then 8 bytes for the size of each. 255 and 127 in the right places make the
+  # largest size that there can be.
+  for table in ["blk.0.ffn_gate_exps.weight", "blk.1.ffn_down_exps.weight"]
+    for change in [[4, 32], [4, 128], [12, 1], [12, 95], [20, 0], [20, 1], [20, 5], [20, 7], [20, 255, 255, 255, 127], [20, 255, 255, 255, 255, 255, 255, 255, 127], [0, 2], [0, 4], [0, 5], [28, 99]]
+      expect(starts_with(try why_not_with(file, table, change[0], slice(change, 1, length(change))), "can't "))
+  # A number comes after its name and 4 bytes for its kind.
+  for change in [["expert_count", "0"], ["expert_count", "5"], ["expert_count", "7"], ["expert_used_count", "0"], ["expert_used_count", "7"], ["attention.key_length", "0"], ["attention.key_length", "31"], ["attention.key_length", "64"], ["attention.sliding_window", "0"], ["expert_feed_forward_length", "64"]]
+    expect(starts_with(try why_not_with(file, "gpt-oss." + change[0], 4, [try int(change[1])]), "can't "))
+  # Without these, or with a way that isn't known.
+  for name in ["expert_count", "expert_used_count", "attention.key_length", "attention.sliding_window", "expert_feed_forward_length"]
+    expect(starts_with(try why_not_with(file, "gpt-oss." + name, -1, [88]), "can't "))
+  expect(contains(try why_not_with(file, "gpt-oss.rope.scaling.type", 12, [88]), "stretches the places"))
+  for bits in [[0, 0, 0, 0], [0, 0, 192, 127], [0, 0, 128, 127], [0, 0, 0, 191]]
+    expect(starts_with(try why_not_with(file, "gpt-oss.rope.scaling.factor", 4, bits), "can't "))

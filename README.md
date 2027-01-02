@@ -38,17 +38,21 @@ fn main()
   print("")
 ```
 
-`talk.heat = 0.7` makes answers differ, and `talk.seed` chooses which one you get. The comments in [neural.na](libraries/neural/neural.na) describe every function.
+`talk.heat = 0.7` makes answers differ, and `talk.seed` chooses which one you get. `neural.ask_turns` answers a whole conversation with its system text, questions and earlier answers.
+
+gpt-oss thinks before it answers. `next_piece` only gives the answer, so the first piece can take a while. `talk.effort` is "low", "medium" or "high", and `talk.most` also counts the thoughts.
+
+The comments in [neural.na](libraries/neural/neural.na) describe every function.
 
 ## What works
 
 | | |
 |---|---|
 | Files | GGUF, version 2 and 3. The weights stay in the file, and the system only loads what is used |
-| Models | The kinds `llama`, `qwen2` and `granitehybrid`, which mixes Mamba 2 with attention. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M and [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) |
-| Weights | 32 and 16 bits, 8 bits as `Q8_0`, 4 bits as `Q4_0`, and files with `Q4_K_M` in their name, which mix `Q4_K`, `Q6_K` and sometimes `Q5_0` |
-| Tokens | The ways of Qwen 2, SmolLM and Granite 4. Models that cut text in another way, such as Llama 3, are refused for now |
-| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere. With `--card`, a graphics card through Vulkan, except for models that keep a state. Weights in Q4_K and Q6_K stay as small there as in the file, and others take 32 bits each |
+| Models | The kinds `llama`, `qwen2`, `granitehybrid`, which mixes Mamba 2 with attention, and `gpt-oss`, whose layers have several experts. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M, [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) and [gpt-oss 20B](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF), which needs about 13 GB of free memory |
+| Weights | 32 and 16 bits, 8 bits as `Q8_0`, 4 bits as `Q4_0`, files with `Q4_K_M` in their name, which mix `Q4_K`, `Q6_K` and sometimes `Q5_0`, and `MXFP4`, in which gpt-oss comes |
+| Tokens | The ways of Qwen 2, SmolLM, Granite 4 and GPT-4o. Models that cut text in another way, such as Llama 3, are refused for now |
+| Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere. With `--card`, a graphics card through Vulkan, except for models that keep a state or have several experts. Weights in Q4_K and Q6_K stay as small there as in the file, and others take 32 bits each |
 
 A file that it can't use gets a message that says why.
 

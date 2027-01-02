@@ -5,6 +5,7 @@
 # first, in blocks of 32 with a scale for each. The sum of a block is exact, so the results are the same on every processor.
 use formats
 use eights
+use mx
 use curves
 
 # How many tokens go through the layers together. More of them use each piece of weights more often while it is in the cache.
@@ -118,6 +119,8 @@ fn dot_rows(work: Work, file: bytes, from: int, rows: int, room: int, x: [number
           many_words_packed(work, file, from, rows, groups, out)
     Format.q5_0, Format.q4_k, Format.q6_k
       eights(work, file, from, rows, groups, out)
+    Format.mxfp4
+      mx_rows(work, file, from, rows, groups, out)
   return out
 
 # Four rows together, and then those that are left.
@@ -261,8 +264,8 @@ fn rest_f16(raw: bytes, at: int, x: [number], x_at: int, first: int, columns: in
     rest += get_number16(raw, at + i * 2) * x[x_at + i]
   return rest
 
-# `x * sigmoid(x) * by`, the gate between the two halves of the thinking part of a layer.
-fn gate(x: [number], by: [number], width: int, words: int)
+# `x * sigmoid(x) * by`, the gate between the two halves of the thinking part of a layer. `clipped` chooses the gate of gpt-oss.
+fn gate(x: [number], by: [number], width: int, words: int, clipped: bool)
   for w in 0..words at once
     let g = filled(width, 0.0)
     let u = filled(width, 0.0)
@@ -270,7 +273,11 @@ fn gate(x: [number], by: [number], width: int, words: int)
       g[i] = x[w * width + i]
     for i in 0..width
       u[i] = by[w * width + i]
-    let mine = gated(g, u, width)
+    let mine: [number] = []
+    if clipped
+      mine = gated_clipped(g, u, width)
+    else
+      mine = gated(g, u, width)
     for i in 0..width
       x[w * width + i] = mine[i]
 
@@ -281,6 +288,16 @@ fn gated(x: [number], by: [number], count: int) -> [number]
   grow(out, count)
   for i in 0..count
     out[i] = x[i] / (2.0 + out[i]) * by[i]
+  return out
+
+# The same with a steeper curve, where `x` stays below 7 and `by` between -7 and 7, and with 1 more for `by`.
+fn gated_clipped(x: [number], by: [number], count: int) -> [number]
+  let out = filled(count, 0.0)
+  for i in 0..count
+    out[i] = min(x[i], 7.0) * -1.702
+  grow(out, count)
+  for i in 0..count
+    out[i] = min(x[i], 7.0) / (2.0 + out[i]) * (max(-7.0, min(7.0, by[i])) + 1.0)
   return out
 
 # Both tables of the gate with one word: `out[r]` is `g * sigmoid(g) * u`, where row `r` of the first table gives `g`, and that of the second
@@ -586,8 +603,9 @@ fn turn(x: [number], at: int, size: int, halves: bool, cosines: [number], sines:
     x[at + 2 * i + 1] = left * sines[angles_at + i] + right * cosines[angles_at + i]
 
 # What a head of a model looks like. `count` is how many words there were before these, and `room` how many there can be, which is a
-# multiple of `strip`. `sharing` heads have the same keys. `scale` keeps what they find small.
-record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0 halves=false scale=1.0
+# multiple of `strip`. `sharing` heads have the same keys. `scale` keeps what they find small. With a `window`, each word only looks at so many, and it is
+# one of them itself. `sinks` has a score for each head that takes a share away from the words, and nothing comes from it. It can be empty.
+record Heads heads=0 sharing=1 size=0 room=0 count=0 words=0 halves=false scale=1.0 window=0 sinks:[number]
 
 # What is remembered of each word lies in strips, 16 numbers wide. For the keys, a strip has 16 words: the first number of each, then the
 # second of each. For the values, it has 16 numbers of a head: those of the first word, then those of the second. So the processor can work on
@@ -659,29 +677,39 @@ fn one_head(h: Heads, first: int, head: int, queries: [number], keys: [number], 
       asked[d * side + w] = query[d]
   let count = h.count + first + many
   let strips = (count + strip - 1) // strip
+  # Nobody here looks at the strips before this one.
+  let begin = first_seen(h, first) // strip
   let at = head // h.sharing * size * h.room
   let tiles = filled(strips * strip * side, 0.0)
-  for s in 0..strips
+  for s in begin..strips
     if side == 1
       one_strip(asked, 0, keys, at + s * strip * size, tiles, s * strip, size)
     else
       five_strips(asked, 0, keys, at + s * strip * size, tiles, s * strip * panel, size)
-  let scores = filled(strips * strip, 0.0)
-  # A word doesn't look at those after it, so they keep a share of 0.
+  let scores = filled(strips * strip + 1, 0.0)
+  # A word doesn't look at those after it or before its window, so they keep a share of 0.
   let given = filled(count * side, 0.0)
   for w in 0..many
-    for s in 0..strips
+    for s in begin..strips
       let from = (s * side + w) * strip
       let to = s * strip
       for i in 0..strip
         scores[to + i] = tiles[from + i]
-    let own = h.count + first + w + 1
-    shares(scores, own)
+    let lowest = first_seen(h, first + w)
+    let own = h.count + first + w + 1 - lowest
+    if lowest > 0
+      for i in 0..own
+        scores[i] = scores[lowest + i]
+    if length(h.sinks) > 0
+      scores[own] = h.sinks[head]
+      shares(scores, own + 1)
+    else
+      shares(scores, own)
     for i in 0..own
-      given[i * side + w] = scores[i]
+      given[(lowest + i) * side + w] = scores[i]
   let parts = strips_for(size) // strip
   let sums = filled(parts * strip * side, 0.0)
-  let done = 0
+  let done = begin * strip
   while done < count
     let some = min(deep, count - done)
     for s in 0..parts
@@ -696,6 +724,12 @@ fn one_head(h: Heads, first: int, head: int, queries: [number], keys: [number], 
     for d in 0..size
       out[w * size + d] = sums[(d // strip * side + w) * strip + d % strip]
   return out
+
+# The first word that the new word `w` looks at.
+fn first_seen(h: Heads, w: int) -> int
+  if h.window == 0
+    return 0
+  return max(0, h.count + w + 1 - h.window)
 
 # Five rows of 16 sums. Each step has a number for each row, which is multiplied with 16 numbers of the strip. Noira keeps all sums in
 # registers, and each sum is added up in the order of the steps.

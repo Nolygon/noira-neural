@@ -72,48 +72,66 @@ fn obeys(j: json.Json, at: int, s: json.Json, rule: int) -> bool
         return false
   return true
 
-fn test_nonsense()
-  for name in ["q8_0", "experts-mxfp4"]
-    let model = try neural.open_model(f"tests/{name}.gguf")
-    let talk = neural.new_talk(model, 0)
-    for schema in schemas()
-      let s = try json.read_json(schema)
-      let whole = 0
-      for seed in 0..25
-        talk.form = try neural.json_form("answer", "", schema)
-        talk.heat = [0.0, 0.3, 1.0, 2.0, 5.0][seed % 5]
-        talk.enough = 1.0
-        talk.seed = seed
-        # The tiny models have little room, which the schema needs as well.
-        talk.most = 150
-        talk.used = 0
-        talk.told = []
-        if model.harmony
-          try neural.ask(model, talk, text(seed))
-          # What it thinks has no end of its own.
-          for i in 0..8
-            neural.next_token(model, talk)
-          talk.waiting = -1
-          talk.scores[model.end] = 1000000.0
-        else
-          try neural.tell(model, talk, f"{seed} the cat")
-        let all = ""
-        while neural.next_piece(model, talk)
-          all += talk.piece
-        expect(talk.trouble == "")
-        let form = talk.form
-        if form and form.done
-          whole += 1
-          let j = json.read_json(all) else problem
-            print(f"{name} {schema} {seed}: {problem.message} in {all}")
-            fail problem
-          if not obeys(j, 0, s, 0)
-            print(f"{name} {schema} {seed}: {all}")
-          expect(obeys(j, 0, s, 0))
-        else
-          expect(talk.said >= talk.most or talk.used == talk.room)
-      expect(whole > 0)
-      print(f"{name}: {whole} of 25 whole, {slice(schema, 0, min(60, length(schema)))}")
+fn test_nonsense_plain_1()
+  try nonsense("q8_0", 0)
+
+fn test_nonsense_plain_2()
+  try nonsense("q8_0", 3)
+
+fn test_nonsense_plain_3()
+  try nonsense("q8_0", 6)
+
+fn test_nonsense_experts_1()
+  try nonsense("experts-mxfp4", 0)
+
+fn test_nonsense_experts_2()
+  try nonsense("experts-mxfp4", 3)
+
+fn test_nonsense_experts_3()
+  try nonsense("experts-mxfp4", 6)
+
+# Three of the nine schemas at a time, because a test may take a minute, and a Mac has one core for this.
+fn nonsense(name: text, from: int) or mistake
+  let model = try neural.open_model(f"tests/{name}.gguf")
+  let talk = neural.new_talk(model, 0)
+  for schema in slice(schemas(), from, from + 3)
+    let s = try json.read_json(schema)
+    let whole = 0
+    for seed in 0..25
+      talk.form = try neural.json_form("answer", "", schema)
+      talk.heat = [0.0, 0.3, 1.0, 2.0, 5.0][seed % 5]
+      talk.enough = 1.0
+      talk.seed = seed
+      # The tiny models have little room, which the schema needs as well.
+      talk.most = 150
+      talk.used = 0
+      talk.told = []
+      if model.harmony
+        try neural.ask(model, talk, text(seed))
+        # What it thinks has no end of its own.
+        for i in 0..8
+          neural.next_token(model, talk)
+        talk.waiting = -1
+        talk.scores[model.end] = 1000000.0
+      else
+        try neural.tell(model, talk, f"{seed} the cat")
+      let all = ""
+      while neural.next_piece(model, talk)
+        all += talk.piece
+      expect(talk.trouble == "")
+      let form = talk.form
+      if form and form.done
+        whole += 1
+        let j = json.read_json(all) else problem
+          print(f"{name} {schema} {seed}: {problem.message} in {all}")
+          fail problem
+        if not obeys(j, 0, s, 0)
+          print(f"{name} {schema} {seed}: {all}")
+        expect(obeys(j, 0, s, 0))
+      else
+        expect(talk.said >= talk.most or talk.used == talk.room)
+    expect(whole > 0)
+    print(f"{name}: {whole} of 25 whole, {slice(schema, 0, min(60, length(schema)))}")
 
 # The text of a token.
 fn plain(m: neural.Model, token: int) -> text

@@ -223,14 +223,16 @@ fn start_form(f: Form)
 
 # The next token, or -1 when the model has none that fits.
 #
-# gpt-oss thinks freely first. Any sign ends that, and then the signs for its answer follow, because it could also stop there or ask for a tool.
+# gpt-oss and Gemma 4 think freely first. Any sign ends that, and then the signs for the answer follow, because it could also stop there or ask for a tool.
 fn pick_in_form(m: Model, t: Talk, f: Form) -> int
   if length(f.next) > 0
     return remove(f.next, 0)
   if t.part == Part.other
     let token = pick(t)
-    if m.kinds[token] != 3 and m.kinds[token] != 4
+    if not is_sign(m, token)
       return token
+    if m.thoughts
+      return token_named(m, "<channel|>")
     f.next = [token_named(m, m.turn_start)]
     push_all(f.next, encode(m, "assistant"))
     push(f.next, token_named(m, "<|channel|>"))
@@ -285,13 +287,13 @@ fn pick_fitting(m: Model, t: Talk, f: Form) -> int
 fn first_bytes(m: Model, count: int) -> [int]
   let out = filled(count, 256)
   for i in 0..min(count, length(m.names))
-    if m.kinds[i] == 3 or m.kinds[i] == 4 or m.names[i] == ""
+    if is_sign(m, i) or m.names[i] == ""
       continue
     out[i] = decode(m, i)[0]
   return out
 
 fn fits_form(m: Model, f: Form, token: int) -> bool
-  if token >= length(m.names) or m.kinds[token] == 3 or m.kinds[token] == 4 or m.names[token] == ""
+  if token >= length(m.names) or is_sign(m, token) or m.names[token] == ""
     return false
   return length(paths_after(f, decode(m, token))) > 0
 

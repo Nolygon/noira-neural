@@ -10,7 +10,7 @@ fn main()
     try surprise(model, what)
     return
   let rows = lines(try read_file(args()[2]))
-  let tokens = neural.tokens_of(model, what)
+  let tokens = all_tokens(model, what)
   let theirs = try ints_in(rows[0])
   let same = 0
   while same < min(length(tokens), length(theirs)) and tokens[same] == theirs[same]
@@ -45,6 +45,13 @@ fn main()
       try neural.tell_tokens(model, talk, [answer[agree - 1]])
   print(f"; scores: at most {most} apart, {number(sqrt(squares / all)) * 100.0}% on average; answer: {agree} of {length(answer)} tokens the same")
 
+# With the sign that some models need before everything else, as `tell` and llama.cpp add it.
+fn all_tokens(model: neural.Model, what: text) -> [int]
+  let out = neural.tokens_of(model, what)
+  if model.first >= 0
+    insert(out, 0, model.first)
+  return out
+
 fn ints_in(row: text) -> [int] or mistake
   let out: [int] = []
   for word in split(row)
@@ -53,7 +60,7 @@ fn ints_in(row: text) -> [int] or mistake
 
 # The mean of -ln(share) that the model gave each token before it saw it.
 fn surprise(model: neural.Model, what: text) or mistake
-  let tokens = neural.tokens_of(model, what)
+  let tokens = all_tokens(model, what)
   let talk = neural.new_talk(model, 2048)
   let sum: number64 = 0.0
   for i in 0..length(tokens) - 1

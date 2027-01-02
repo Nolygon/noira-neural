@@ -25,6 +25,8 @@ def fact(name, kind, value):
         return text(name) + struct.pack("<IIQ", 9, 8, len(value)) + b"".join(map(text, value))
     if kind == "ints":
         return text(name) + struct.pack("<IIQ", 9, 5, len(value)) + struct.pack(f"<{len(value)}i", *value)
+    if kind == "bools":
+        return text(name) + struct.pack("<IIQ", 9, 7, len(value)) + struct.pack(f"<{len(value)}?", *value)
     code, letter = {"int": (4, "I"), "number": (6, "f"), "bool": (7, "?")}[kind]
     return text(name) + struct.pack("<I" + letter, code, value)
 
@@ -108,6 +110,58 @@ def merges_of(parts, count):
     return out
 
 
+# Gemma 4 writes a space as this sign, has a token for each byte that no other one has, and cuts a text only where its lines end.
+SPACE = "\u2581"
+
+
+def gemma_tokens():
+    with open(sys.argv[1] + "/long.txt", encoding="utf8") as f:
+        letters = list(f.read().replace(" ", SPACE).replace("\n", ""))
+    signs = [("<pad>", 3), ("<eos>", 3), ("<bos>", 3), ("<unk>", 3), ("<mask>", 3)] + [(f"<0x{b:02X}>", 6) for b in range(256)]
+    signs += [("\n" * n, 1) for n in range(1, 4)] + [("<b>", 4), ("</b>", 4), ("</b></b>", 4)]
+    # It can name a pair twice, and then the first place counts.
+    merges = merges_of(letters, 200) + [SPACE + " " + SPACE, SPACE * 2 + " " + SPACE * 2]
+    names = sorted({x for x in letters + list("abcdefghijklmnopqrstuvwxyz" + SPACE) + [chr(x) for x in range(33, 127)]})
+    names += [n for n in dict.fromkeys(m.replace(" ", "") for m in merges) if n not in names]
+    signs += [(n, 1) for n in names]
+    signs += [("<|turn>", 3), ("<turn|>", 3), ("<|think|>", 3)]
+    signs += [(n, 4) for n in ("<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", '<|"|>')]
+    return [n for n, _ in signs], [k for _, k in signs], merges
+
+
+# The text part of Gemma 4. Its heads are twice as wide and share one key in the layers that look at all words, and those have no table for values.
+def gemma(path, kind):
+    arch = "gemma4"
+    width, inner = (256, 256) if kind == "q4_K" else (64, 96)
+    rnd = random.Random(arch + kind)
+    tokens, kinds, merges = gemma_tokens()
+    narrow = [True, False, True]
+    shared = [SHARED if n else 1 for n in narrow]
+    each = [width // HEADS if n else width // HEADS * 2 for n in narrow]
+    facts = [fact("general.architecture", "text", arch), fact("general.name", "text", f"tiny {arch} {kind}")]
+    facts += [fact(f"{arch}.{n}", "int", x) for n, x in [
+        ("block_count", len(narrow)), ("context_length", 1024), ("embedding_length", width), ("feed_forward_length", inner),
+        ("embedding_length_per_layer_input", 0), ("attention.head_count", HEADS), ("attention.key_length", each[1]),
+        ("attention.value_length", each[1]), ("attention.key_length_swa", each[0]), ("attention.value_length_swa", each[0]),
+        ("rope.dimension_count", each[1]), ("rope.dimension_count_swa", each[0]), ("attention.sliding_window", WINDOW), ("attention.shared_kv_layers", 0)]]
+    facts += [fact(f"{arch}.{n}", "number", x) for n, x in [
+        ("rope.freq_base", 1e6), ("rope.freq_base_swa", 10000.0), ("attention.layer_norm_rms_epsilon", 1e-6), ("final_logit_softcapping", 30.0)]]
+    facts += [fact(arch + ".attention.head_count_kv", "ints", shared), fact(arch + ".attention.sliding_window_pattern", "bools", narrow)]
+    facts += [fact("tokenizer.ggml.model", "text", "gemma4"), fact("tokenizer.ggml.tokens", "texts", tokens), fact("tokenizer.ggml.token_type", "ints", kinds),
+        fact("tokenizer.ggml.merges", "texts", merges), fact("tokenizer.ggml.bos_token_id", "int", 2), fact("tokenizer.ggml.eos_token_id", "int", 1),
+        fact("tokenizer.ggml.add_bos_token", "bool", True), fact("tokenizer.ggml.add_space_prefix", "bool", False),
+        fact("tokenizer.chat_template", "text", "<|turn>")]
+    tables = [("token_embd.weight", width, len(tokens), kind), ("output_norm.weight", width, 0, "f32"), ("rope_freqs.weight", each[1] // 2, 0, "f32")]
+    for i, size in enumerate(each):
+        tables += [(f"blk.{i}.{n}.weight", width, 0, "f32") for n in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm")]
+        tables += [(f"blk.{i}.{n}.weight", size, 0, "f32") for n in ("attn_q_norm", "attn_k_norm")]
+        tables += [(f"blk.{i}.{n}.weight", a, b, kind) for n, a, b in [
+            ("attn_q", width, HEADS * size), ("attn_k", width, shared[i] * size), ("attn_v", width, shared[i] * size), ("attn_output", HEADS * size, width),
+            ("ffn_gate", width, inner), ("ffn_up", width, inner), ("ffn_down", inner, width)] if narrow[i] or n != "attn_v"]
+        tables.append((f"blk.{i}.layer_output_scale.weight", 1, 0, "f32"))
+    write(path, rnd, tables, facts, "q4_K")
+
+
 def model(path, arch, cut, kind, tied):
     hybrid = arch == "granitehybrid"
     oss = arch == "gpt-oss"
@@ -188,12 +242,16 @@ def model(path, arch, cut, kind, tied):
             ("ffn_up", WIDTH, INNER, kind), ("ffn_down", INNER, WIDTH, kind)]]
         if arch == "qwen2":
             tables += [(f"blk.{i}.attn_{n}.bias", a, 0, "f32") for n, a in [("q", WIDTH), ("k", each), ("v", each)]]
+    write(path, rnd, tables, facts)
+
+
+def write(path, rnd, tables, facts, queries="q5_0"):
     head, data = b"", b""
     for name, columns, rows, how in tables:
         if how == "q4_K" and any(n in name for n in ("attn_v", "ffn_down", "output.w")):
             how = "q6_K"
         if how == "q4_K" and "attn_q" in name:
-            how = "q5_0"
+            how = queries
         if how == "mxfp4" and "exps" not in name:
             how = "q8_0"
         data += bytes(-len(data) % 32)
@@ -201,7 +259,11 @@ def model(path, arch, cut, kind, tied):
         rows = math.prod(sizes[1:])
         head += text(name) + struct.pack(f"<I{len(sizes)}QIQ", len(sizes), *sizes, {"f32": 0, "f16": 1, "q4_0": 2, "q5_0": 6, "q8_0": 8, "q4_K": 12, "q6_K": 14, "mxfp4": 39}[how], len(data))
         # A state has to fade, so what says how fast is below 0.
-        middle, wide = (1.0, 0.2) if "norm" in name else (-1.0, 0.2) if "ssm_a" in name else (0.0, 0.2)
+        middle, wide = (1.0, 0.2) if "norm" in name or "scale" in name else (-1.0, 0.2) if "ssm_a" in name else (0.0, 0.2)
+        if name == "rope_freqs.weight":
+            # Only the first quarter turns.
+            data += pack(how, [1.0 if k < columns // 4 else 1e30 for k in range(columns)])
+            continue
         for _ in range(rows):
             data += pack(how, [rnd.gauss(middle, wide) for _ in range(columns)])
     out = b"GGUF" + struct.pack("<IQQ", 3, len(tables), len(facts)) + b"".join(facts) + head
@@ -218,3 +280,6 @@ model(sys.argv[1] + "/hybrid-q8_0.gguf", "granitehybrid", "dbrx", "q8_0", True)
 model(sys.argv[1] + "/q4_k_m.gguf", "llama", "smollm", "q4_K", False)
 model(sys.argv[1] + "/experts.gguf", "gpt-oss", "gpt-4o", "f16", False)
 model(sys.argv[1] + "/experts-mxfp4.gguf", "gpt-oss", "gpt-4o", "mxfp4", False)
+gemma(sys.argv[1] + "/gemma.gguf", "f16")
+gemma(sys.argv[1] + "/gemma-q8_0.gguf", "q8_0")
+gemma(sys.argv[1] + "/gemma-q4_k_m.gguf", "q4_K")

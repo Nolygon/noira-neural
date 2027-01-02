@@ -3,6 +3,9 @@
 # names first become one, again and again, until none are left.
 #
 # How text is cut into words differs a little between models. `cut` knows the ways of Qwen 2, of Llama 3, of SmolLM and of GPT-4o.
+#
+# Gemma 4 does it differently: words begin as characters, spaces become `▁`, and only the ends of lines cut a text. A character without a token becomes
+# its bytes, which have names such as `<0xE2>`.
 use gguf
 use neural
 
@@ -14,14 +17,16 @@ record Sign at=0 code=0 sort=Sort.other
 
 fn read_tokens(g: Gguf, m: Model) or mistake
   let maker = get(g.texts, "tokenizer.ggml.model", "")
-  if maker != "gpt2"
-    fail f"its way to make tokens doesn't work yet: `{maker}`. Only `gpt2` does."
+  if maker != "gpt2" and maker != "gemma4"
+    fail f"its way to make tokens doesn't work yet: `{maker}`. `gpt2` and `gemma4` do."
   m.names = try texts_of(g, "tokenizer.ggml.tokens")
   m.kinds = try ints_of(g, "tokenizer.ggml.token_type")
   if length(m.names) != length(m.kinds)
     fail "its tokens are damaged."
   let way = get(g.texts, "tokenizer.ggml.pre", "")
-  if way == "qwen2"
+  if maker == "gemma4"
+    m.cut = Cut.gemma
+  else if way == "qwen2"
     m.cut = Cut.qwen2
   else if way == "smollm"
     m.cut = Cut.smollm
@@ -35,10 +40,17 @@ fn read_tokens(g: Gguf, m: Model) or mistake
     if not contains(m.ids, name)
       m.ids[name] = i
   for i, pair in try texts_of(g, "tokenizer.ggml.merges")
-    m.ranks[pair] = i
+    if not contains(m.ranks, pair)
+      m.ranks[pair] = i
   m.end = get(g.ints, "tokenizer.ggml.eos_token_id", -1)
-  if get(g.ints, "tokenizer.ggml.add_bos_token", 0) == 1
+  # Files of Gemma 4 don't always say that it needs this, and llama.cpp adds it too.
+  if get(g.ints, "tokenizer.ggml.add_bos_token", 0) == 1 or m.cut == Cut.gemma
     m.first = get(g.ints, "tokenizer.ggml.bos_token_id", -1)
+  if contains(g.series, "tokenizer.ggml.suppress_tokens")
+    m.never = try ints_of(g, "tokenizer.ggml.suppress_tokens")
+  if m.cut == Cut.gemma
+    find_splits(m)
+    return
   add_signs(m)
   let rows = lines(embed("letters.txt"))
   m.letters = ends_of(rows[0])
@@ -46,6 +58,21 @@ fn read_tokens(g: Gguf, m: Model) or mistake
   m.capitals = ends_of(rows[2])
   m.smalls = ends_of(rows[3])
   m.marks = ends_of(rows[4])
+
+# Tokens of the kind 4 are cut out of a text first. Apart from signs such as `<|channel>`, which nobody may write, they are only text.
+fn find_splits(m: Model)
+  let found: [int] = []
+  let most = 0
+  for i, kind in m.kinds
+    let name = m.names[i]
+    if kind == 4 and name != "" and not starts_with(name, "<|") and not ends_with(name, "|>")
+      push(found, i)
+      m.kinds[i] = 1
+      most = max(most, length(name))
+  for back in 0..most
+    for i in found
+      if length(m.names[i]) == most - back
+        push(m.splits, i)
 
 # The bytes that can be seen stand for themselves, and the others for the letters from number 256 on.
 fn add_signs(m: Model)
@@ -155,6 +182,9 @@ fn cut(m: Model, what: text) -> [text]
         end = smollm_end(signs, at, count)
       Cut.gpt4o
         end = gpt4o_end(m, signs, at, count)
+      Cut.gemma
+        # `encode_lines` does it.
+        end = count
     push(out, slice(what, signs[at].at, signs[end].at))
     at = end
   return out
@@ -322,8 +352,70 @@ fn smollm_end(signs: [Sign], at: int, count: int) -> int
 # The tokens of a text. Signs such as `<|im_end|>` in it are only letters here, so nobody can end an answer by writing one.
 fn encode(m: Model, what: text) -> [int]
   let out: [int] = []
+  if m.cut == Cut.gemma
+    encode_around(m, what, 0, out)
+    return out
   for word in cut(m, what)
     encode_word(m, word, out)
+  return out
+
+# The tokens of a text for Gemma 4, where `m.splits` are cut out from number `which` on.
+fn encode_around(m: Model, what: text, which: int, out: [int])
+  while which < length(m.splits)
+    let name = m.names[m.splits[which]]
+    let at = find(what, name)
+    if at < 0
+      which += 1
+      continue
+    encode_around(m, slice(what, 0, at), which + 1, out)
+    push(out, m.splits[which])
+    what = slice(what, at + length(name), length(what))
+  encode_lines(m, replace(what, " ", "▁"), out)
+
+fn encode_lines(m: Model, what: text, out: [int])
+  let at = 0
+  while at < length(what)
+    let ends = what[at] == 10
+    let end = at + 1
+    while end < length(what) and (what[end] == 10) == ends
+      end += 1
+    let part = slice(what, at, end)
+    at = end
+    let whole = -1
+    if ends
+      whole = get(m.ids, part, -1)
+    if whole >= 0
+      push(out, whole)
+      continue
+    for one in merged(m, letters_of(part))
+      let id = get(m.ids, one, -1)
+      if id >= 0
+        push(out, id)
+        continue
+      for i in 0..length(one)
+        let byte = get(m.ids, f"<0x{hex_digit(one[i] // 16)}{hex_digit(one[i] % 16)}>", -1)
+        if byte >= 0
+          push(out, byte)
+
+fn hex_digit(n: int) -> text
+  return slice("0123456789ABCDEF", n, n + 1)
+
+# The characters of a text. What isn't whole counts as it is.
+fn letters_of(what: text) -> [text]
+  let out: [text] = []
+  let at = 0
+  while at < length(what)
+    let first = what[at]
+    let size = 1
+    if first >= 240
+      size = 4
+    else if first >= 224
+      size = 3
+    else if first >= 192
+      size = 2
+    let end = min(at + size, length(what))
+    push(out, slice(what, at, end))
+    at = end
   return out
 
 fn encode_word(m: Model, word: text, out: [int])
@@ -334,38 +426,96 @@ fn encode_word(m: Model, word: text, out: [int])
   if length(parts) == 1 and whole >= 0
     push(out, whole)
     return
-  # The place in the list of merges for each part and the one behind it.
-  let never = length(m.ranks)
-  let ranks: [int] = []
-  for i in 0..length(parts) - 1
-    push(ranks, get(m.ranks, parts[i] + " " + parts[i + 1], never))
-  while length(ranks) > 0
-    let best = 0
-    for i in 0..length(ranks)
-      if ranks[i] < ranks[best]
-        best = i
-    if ranks[best] == never
-      break
-    parts[best] = parts[best] + parts[best + 1]
-    remove(parts, best + 1)
-    remove(ranks, best)
-    if best > 0
-      ranks[best - 1] = get(m.ranks, parts[best - 1] + " " + parts[best], never)
-    if best < length(ranks)
-      ranks[best] = get(m.ranks, parts[best] + " " + parts[best + 1], never)
-  for part in parts
+  for part in merged(m, parts)
     let id = get(m.ids, part, -1)
     if id >= 0
       push(out, id)
+
+# Joins the two neighbours that the list of merges names first, the leftmost of them, until it names none that are left.
+fn merged(m: Model, parts: [text]) -> [text]
+  let count = length(parts)
+  # The place in that list for each part and the one behind it, or -1. `heap` has them too, with the part they begin at, and the first is the lowest. It
+  # can have some that are out of date.
+  let ranks = filled(count, -1)
+  let next: [int] = []
+  let before: [int] = []
+  let heap: [int] = []
+  for i in 0..count
+    push(next, i + 1)
+    push(before, i - 1)
+  for i in 0..count
+    look_for_merge(m, parts, next, ranks, heap, i)
+  while length(heap) > 0
+    let top = take_lowest(heap)
+    let at = top % most_parts
+    if ranks[at] != top // most_parts
+      continue
+    let gone = next[at]
+    parts[at] = parts[at] + parts[gone]
+    ranks[gone] = -1
+    next[at] = next[gone]
+    if next[at] < count
+      before[next[at]] = at
+    look_for_merge(m, parts, next, ranks, heap, at)
+    if before[at] >= 0
+      look_for_merge(m, parts, next, ranks, heap, before[at])
+  let out: [text] = []
+  let at = 0
+  while at < count
+    push(out, parts[at])
+    at = next[at]
+  return out
+
+# More than a text can have parts.
+const most_parts = 4294967296
+
+fn look_for_merge(m: Model, parts: [text], next: [int], ranks: [int], heap: [int], at: int)
+  ranks[at] = -1
+  if next[at] >= length(parts)
+    return
+  ranks[at] = get(m.ranks, parts[at] + " " + parts[next[at]], -1)
+  if ranks[at] < 0
+    return
+  # Each number in the heap is at least as large as the one at half its place.
+  let new = ranks[at] * most_parts + at
+  let to = length(heap)
+  push(heap, new)
+  while to > 0 and heap[(to - 1) // 2] > new
+    heap[to] = heap[(to - 1) // 2]
+    to = (to - 1) // 2
+  heap[to] = new
+
+fn take_lowest(heap: [int]) -> int
+  let lowest = heap[0]
+  let last = pop(heap)
+  let count = length(heap)
+  if count == 0
+    return lowest
+  let to = 0
+  while to * 2 + 1 < count
+    let child = to * 2 + 1
+    if child + 1 < count and heap[child + 1] < heap[child]
+      child += 1
+    if heap[child] >= last
+      break
+    heap[to] = heap[child]
+    to = child
+  heap[to] = last
+  return lowest
 
 # The bytes of a token. A character can be spread over two tokens, so one alone may not be text yet.
 fn decode(m: Model, id: int) -> text
   if id < 0 or id >= length(m.names)
     return ""
-  if m.kinds[id] == 3 or m.kinds[id] == 4
-    return m.names[id]
-  let out: [int] = []
   let name = m.names[id]
+  if is_sign(m, id)
+    return name
+  if m.cut == Cut.gemma
+    if m.kinds[id] == 6 and length(name) == 6
+      let hex = "0123456789ABCDEF"
+      return from_bytes([bit_and(find(hex, slice(name, 3, 4)) * 16 + find(hex, slice(name, 4, 5)), 255)])
+    return replace(name, "▁", " ")
+  let out: [int] = []
   let at = 0
   while at < length(name)
     let code = name[at]

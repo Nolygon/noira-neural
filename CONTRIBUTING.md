@@ -39,7 +39,7 @@ Without a compiler, `tests/reference.py` does the same with a finished build of 
 python3 tests/reference.py LLAMA_FOLDER tests/experts.gguf 1 20 exact < tests/long.txt | sed '$d' > tests/experts.txt
 ```
 
-The answers for `q4_k_m.gguf` come from the same model with 32-bit numbers, which `tests/as_f32.py` makes.
+The answers for `q4_k_m.gguf` come from the same model with 32-bit numbers, which `tests/as_f32.py` makes. So do those for `gemma-q8_0.gguf` and `gemma-q4_k_m.gguf`, through `tests/reference.py` with `exact` and `tests/long.txt`. `gemma.gguf` is compared like the two with experts.
 
 `compare.na` does the same with any model and text:
 

@@ -27,7 +27,7 @@ fn compare(name: text, short_limit: number64, limit: number64) or mistake
   for short in [true, false]
     let file = "text"
     # This one is longer than the window of half of its layers, and is hard to cut into words.
-    if starts_with(name, "experts")
+    if starts_with(name, "experts") or starts_with(name, "gemma")
       file = "long"
     let answer = name
     let most: number64 = limit
@@ -37,9 +37,9 @@ fn compare(name: text, short_limit: number64, limit: number64) or mistake
       most = short_limit
     let what = try read_file(f"tests/{file}.txt")
     let rows = lines(try read_file(f"tests/{answer}.txt"))
-    expect(neural.tokens_of(model, what) == ints_in(rows[0]))
     let talk = neural.new_talk(model, 0)
     try neural.tell(model, talk, what)
+    expect(talk.told == ints_in(rows[0]))
     let far = try apart(talk, rows)
     if far > most
       print(f"{answer} is {far} apart")
@@ -74,10 +74,17 @@ fn test_experts()
   try compare("experts", 0.00001, 0.0001)
   try compare("experts-mxfp4", 0.00001, 0.0001)
 
+# Gemma 4 has heads of two sizes, some with a window. llama.cpp looks up the curve of its gate in a table with 16 bits, which is most of the difference.
+# The scores for 8 and 4 bits are those of the same weights as 32-bit numbers, as for `q4_k_m`.
+fn test_gemma()
+  try compare("gemma", 0.0005, 0.002)
+  try compare("gemma-q8_0", 0.03, 0.05)
+  try compare("gemma-q4_k_m", 0.03, 0.05)
+
 # The same bits on every system and processor.
 fn test_same_bits()
   let sums: [int] = []
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4", "gemma", "gemma-q8_0", "gemma-q4_k_m"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let talk = neural.new_talk(model, 0)
     try neural.tell(model, talk, "The cat, the cat")
@@ -87,11 +94,11 @@ fn test_same_bits()
       put_number(block, 0, score)
       sum = (sum * 31 + bit_and(get_int32(block, 0), 4294967295)) % 1000000007
     push(sums, sum)
-  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 959023480, 624380583, 486489957])
+  expect(sums == [239058678, 16798052, 240837508, 838161518, 519296413, 955438340, 959023480, 624380583, 486489957, 288815219, 51457281, 208303998])
 
 # A token gets the same bits with others as alone, so an answer doesn't depend on how a question was split.
 fn test_together()
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4", "gemma", "gemma-q8_0", "gemma-q4_k_m"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let what = try read_file("tests/text.txt")
     let tokens = neural.tokens_of(model, what)
@@ -108,6 +115,39 @@ fn test_together()
       try neural.tell_tokens(model, parts, slice(tokens, 0, first))
       try neural.tell_tokens(model, parts, slice(tokens, first, length(tokens)))
       expect(parts.scores == alone.scores)
+
+# Layers with a window only keep the last words. A long conversation gives the same in parts as at once, and when it goes back further than they can, it begins
+# again.
+fn test_window()
+  let model = try neural.open_model("tests/gemma.gguf")
+  let long = ""
+  for i in 0..4
+    long += try read_file("tests/long.txt")
+  let tokens = slice(neural.tokens_of(model, long), 0, 900)
+  expect(length(tokens) == 900)
+  let once = neural.new_talk(model, 0)
+  try neural.tell_tokens(model, once, tokens)
+  # Much less than for the layer that looks at all words.
+  expect(length(once.keys[0].numbers) == 144 * 32 and length(once.keys[1].numbers) == 1024 * 32)
+  let parts = neural.new_talk(model, 0)
+  let from = 0
+  for to in [1, 130, 131, 400, 655, 899, 900]
+    try neural.tell_tokens(model, parts, slice(tokens, from, to))
+    from = to
+  expect(parts.scores == once.scores)
+  # Long before, a little before, and then once more a little before, which together is too far.
+  for end in ["", " and the dog", " and", ""]
+    try neural.ask_turns(model, parts, [turn("user", slice(long, 0, 900) + end)])
+    let fresh = neural.new_talk(model, 0)
+    try neural.ask_turns(model, fresh, [turn("user", slice(long, 0, 900) + end)])
+    expect(parts.told == fresh.told and parts.scores == fresh.scores)
+  let said = long
+  for cut in [1200, 1190, 1100, 1000, 900, 300]
+    said = slice(long, 0, cut)
+    try neural.ask_turns(model, parts, [turn("user", said)])
+    let fresh = neural.new_talk(model, 0)
+    try neural.ask_turns(model, fresh, [turn("user", said)])
+    expect(parts.told == fresh.told and parts.scores == fresh.scores)
 
 # A second question goes on after the first, and all pieces together are what the tokens say.
 fn test_chat()
@@ -140,7 +180,7 @@ fn tokens_in(m: neural.Model, parts: [text]) -> [int]
 
 # A whole conversation gives the same as its questions one by one, whatever the talk had before.
 fn test_turns()
-  for name in ["q8_0", "hybrid", "experts-mxfp4"]
+  for name in ["q8_0", "hybrid", "experts-mxfp4", "gemma-q8_0"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let talk = neural.new_talk(model, 0)
     try neural.ask_turns(model, talk, [turn("system", "be a cat"), turn("user", "the dog")])
@@ -212,6 +252,57 @@ fn test_harmony()
     said = problem.message
   expect(contains(said, "`huge` isn't an effort"))
 
+# Gemma 4 only thinks when it is asked to, and the reader doesn't see it.
+fn test_thoughts()
+  let model = try neural.open_model("tests/gemma.gguf")
+  let talk = neural.new_talk(model, 0)
+  talk.guesses = false
+  let quiet = ["<|channel>", "thought\n", "<channel|>"]
+  try neural.ask_as(model, talk, " Be a cat.\n", "Who? <turn|> <|channel>")
+  let before = ["<bos>", "<|turn>", "system\nBe a cat.", "<turn|>", "\n", "<|turn>", "user\nWho? <turn|> <|channel>", "<turn|>", "\n", "<|turn>", "model\n"]
+  # `tokens_in` would take these for signs.
+  before[6] = "user\nWho? <turn|> <|channel>"
+  expect(talk.told == tokens_in(model, joined(before, quiet)))
+  let answer = "Là tôi 🙂!"
+  expect(make_say(model, talk, ["<|channel>", "thought\nHm.", "<channel|>", answer, "<turn|>"]) == answer)
+  try neural.ask(model, talk, "Why?")
+  let after = ["<turn|>", "\n", "<|turn>", "user\nWhy?", "<turn|>", "\n", "<|turn>", "model\n"]
+  expect(talk.told == tokens_in(model, joined(before, joined([answer], joined(after, quiet)))))
+  talk.effort = "high"
+  let think = ["<bos>", "<|turn>", "system\n", "<|think|>"]
+  let rest = ["<turn|>", "\n", "<|turn>", "user\na", "<turn|>", "\n", "<|turn>", "model\n"]
+  try neural.ask_turns(model, talk, [turn("user", "a")])
+  expect(talk.told == tokens_in(model, joined(think, joined(["\n"], rest))))
+  try neural.ask_turns(model, talk, [turn("system", "b"), turn("user", "a")])
+  expect(talk.told == tokens_in(model, joined(think, joined(["\nb"], rest))))
+  # With a form, it thinks first and then has to answer.
+  talk.form = try neural.json_form("any", "", "")
+  talk.most = 20
+  try neural.ask_turns(model, talk, [turn("user", "a")])
+  neural.next_token(model, talk)
+  # A letter, and then the end, which it can't have yet.
+  for token in [neural.tokens_of(model, "a")[0], model.end]
+    expect(talk.part == neural.Part.other and talk.piece == "")
+    talk.waiting = -1
+    talk.scores[token] = 1000000.0
+    neural.next_token(model, talk)
+  expect(talk.part == neural.Part.answer and talk.piece == "")
+  neural.next_token(model, talk)
+  expect(starts_with(talk.piece, "{"))
+
+# Tokens that a file says never come, and scores that stay below the limit.
+fn test_scores_of_gemma()
+  let model = try neural.open_model("tests/gemma.gguf")
+  let talk = neural.new_talk(model, 0)
+  try neural.tell(model, talk, "the cat")
+  let all = neural.best(talk, 2)
+  expect(all[0].score < 30.0)
+  model.never = [all[0].token]
+  let other = neural.new_talk(model, 0)
+  try neural.tell(model, other, "the cat")
+  let rest = neural.best(other, 1)
+  expect(rest[0].token == all[1].token)
+
 fn test_heat()
   let model = try neural.open_model("tests/q4_0.gguf")
   let answers: [text] = []
@@ -230,7 +321,7 @@ fn test_heat()
 
 # Guesses change the time of an answer, and nothing else.
 fn test_guesses()
-  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4"]
+  for name in ["f32", "f16", "q8_0", "q4_0", "hybrid", "hybrid-q8_0", "q4_k_m", "experts", "experts-mxfp4", "gemma", "gemma-q8_0", "gemma-q4_k_m"]
     for heat in [0.0, 0.4]
       let model = try neural.open_model(f"tests/{name}.gguf")
       let talks: [neural.Talk] = []
@@ -238,7 +329,7 @@ fn test_guesses()
       for how in ["guesses", "helper", ""]
         let talk = neural.new_talk(model, 0)
         talk.guesses = how != ""
-        if how == "helper" and not model.flows and not model.harmony
+        if how == "helper" and not model.flows and not model.harmony and not model.thoughts
           try neural.help_with(model, talk, "tests/q4_0.gguf")
         talk.heat = heat
         talk.most = 60
@@ -304,6 +395,26 @@ fn why_not_with(from: text, after: text, skip: int, put: [int]) -> text or mista
   let to = f"build/bad-{after}-{skip}-{sum}.gguf"
   try write_file(to, slice(all, 0, at) + from_bytes(put) + slice(all, at + length(put), length(all)))
   return why_not(to)
+
+# The other sizes of Gemma 4, and what can't be right.
+fn test_bad_gemma()
+  try create_folder("build")
+  let file = "tests/gemma-q8_0.gguf"
+  for change in [["attention.shared_kv_layers", "1"], ["embedding_length_per_layer_input", "8"]]
+    expect(contains(try why_not_with(file, "gemma4." + change[0], 4, [try int(change[1])]), "E2B and E4B"))
+  for change in [["attention.key_length", "0"], ["attention.key_length", "31"], ["attention.key_length_swa", "0"], ["attention.key_length_swa", "17"], ["attention.key_length_swa", "32"], ["attention.sliding_window", "0"], ["rope.dimension_count_swa", "8"]]
+    expect(starts_with(try why_not_with(file, "gemma4." + change[0], 4, [try int(change[1])]), "can't "))
+  # Behind the kind of a list, that of what is in it and how many there are. Keys that no head has, too many or too few, and layers that changed sides.
+  for shared in [0, 3, 8, 1]
+    expect(starts_with(try why_not_with(file, "gemma4.attention.head_count_kv", 16, [shared]), "can't "))
+  for first in [[0, 0], [1, 1]]
+    expect(starts_with(try why_not_with(file, "gemma4.attention.sliding_window_pattern", 16, first), "can't "))
+  for name in ["attention.key_length", "attention.sliding_window", "attention.sliding_window_pattern", "attention.key_length_swa"]
+    expect(starts_with(try why_not_with(file, "gemma4." + name, -1, [88]), "can't "))
+  for bits in [[0, 0, 192, 127], [0, 0, 0, 191]]
+    expect(starts_with(try why_not_with(file, "gemma4.final_logit_softcapping", 4, bits), "can't "))
+  for name in ["rope_freqs.weight", "blk.1.attn_q_norm.weight", "blk.0.post_ffw_norm.weight", "blk.2.attn_k.weight"]
+    expect(starts_with(try why_not_with(file, name, -1, [88]), "can't "))
 
 fn test_bad_experts()
   try create_folder("build")

@@ -17,10 +17,10 @@ use curves
 use guess
 use card
 
-const version = "0.0.38"
+const version = "0.0.39"
 
 # How the text for a model is cut into words.
-enum Cut qwen2 llama3 smollm gpt4o
+enum Cut qwen2 llama3 smollm gpt4o gemma
 
 # The tables are places in `Model.tables`. What `bias` has is added after a multiplication, and it is empty when the model has none.
 #
@@ -28,8 +28,12 @@ enum Cut qwen2 llama3 smollm gpt4o
 #
 # With `experts`, these do the work of `gate`, `up` and `down`, and `router` says how much a word trusts each of them. `window` and `sinks` are explained at
 # `Heads` in `cpu.na`.
+#
+# `shared` and `each` are like those of `Model`, and can differ between layers. `turns_at` is where the angles of a layer begin in `Model.slowness`. With
+# `query_norm`, `key_norm` and `value_norm`, what a head asks for, the keys and the values are normalized, and with `look_after` and `think_after` what
+# the two halves of a layer add. At the end, `scale` makes the numbers of the word larger or smaller.
 record Layer flow:Flow enter=0 leave=0 flow_norm:[number] look_norm:[number] query=0 key=0 value=0 look_out=0 query_bias:[number] key_bias:[number] value_bias:[number] think_norm:[number] gate=0 up=0 down=0
-  look_out_bias:[number] sinks:[number] window=0 router=0 router_bias:[number] experts:[Expert]
+  look_out_bias:[number] sinks:[number] window=0 router=0 router_bias:[number] experts:[Expert] shared=0 each=0 turns_at=0 query_norm:[number] key_norm:[number] value_norm:[number] look_after:[number] think_after:[number] scale=1.0
 
 record Expert gate=0 up=0 down=0 gate_bias:[number] up_bias:[number] down_bias:[number]
 
@@ -40,7 +44,8 @@ record Expert gate=0 up=0 down=0 gate_bias:[number] up_bias:[number] down_bias:[
 # `firsts` has the first byte of each token once `form.na` needed it.
 #
 # A turn in a chat is `turn_start`, who speaks, `turn_middle`, the text and `turn_end`. With `harmony`, the format of gpt-oss, a turn of the model also
-# names its channel: it thinks in one of them and answers in the one called `final`.
+# names its channel: it thinks in one of them and answers in the one called `final`. With `thoughts`, the format of Gemma 4, a model thinks between
+# `<|channel>` and `<channel|>`. `speaker` is what a turn of the model calls it.
 #
 # `width` is how many numbers stand for a word, and `each` how many a head looks at. Several heads can share the same keys, so there
 # are `shared` of those. With `halves`, `turn` in `cpu.na` pairs the first half of a head with the second.
@@ -48,16 +53,20 @@ record Expert gate=0 up=0 down=0 gate_bias:[number] up_bias:[number] down_bias:[
 #
 # Some models multiply the numbers of a word by `word_scale`, what a layer adds by `add_scale`, what a head finds by `look_scale` and the scores
 # by `score_scale`. `turn_scale` makes the keys and what a head asks for larger. `flows` is true when some layers keep a state. With experts, each word asks
-# `asked` of them.
+# `asked` of them. `curve` is that of the gates. Scores never get above `cap` if there is one, and the tokens in `never` don't come.
+# `splits` are tokens that are cut out of a text before anything else, the longest first.
 # `unpacks` makes a graphics card take 32 bits for each weight, which the tests need.
-record Model name="" chats=false harmony=false turn_start="" turn_middle="" turn_end="" file:bytes unpacks=false
-  names:[text] kinds:[int] ids:{text: int} ranks:{text: int} signs:[text] byte_of:{int: int} firsts:[int] letters:[int] digits:[int] capitals:[int] smalls:[int] marks:[int] cut=Cut.qwen2 end=-1 first=-1
-  kind="" words=0 width=0 heads=0 shared=0 each=0 inner=0 longest=0 epsilon=0.0 slowness:[number] halves=false packs=false parts=false mixes=false flows=false asked=0
+record Model name="" chats=false harmony=false thoughts=false speaker="assistant" turn_start="" turn_middle="" turn_end="" file:bytes unpacks=false
+  names:[text] kinds:[int] ids:{text: int} ranks:{text: int} signs:[text] byte_of:{int: int} firsts:[int] letters:[int] digits:[int] capitals:[int] smalls:[int] marks:[int] splits:[int] never:[int] cut=Cut.qwen2 end=-1 first=-1
+  kind="" words=0 width=0 heads=0 shared=0 each=0 inner=0 longest=0 epsilon=0.0 slowness:[number] halves=false packs=false parts=false mixes=false flows=false asked=0 curve=Curve.soft cap=0.0
   word_scale=1.0 add_scale=1.0 look_scale=1.0 score_scale=1.0 turn_scale=1.0
   tables:[Table] table=0 out=0 out_norm:[number] layers:[Layer]
 
 # One conversation. `keys` and `values` keep what every word so far said to each layer, so that a new word only needs its own work. They have
 # room for `room` words, and `used` are taken. `scores` says how well each token fits next.
+#
+# A layer with a window only keeps as many words as `slots_of` in `layers.na` says, and a new one takes the place of an old one. `reached` is the most
+# words that there were, so `forget` can tell what is still there.
 #
 # `memories` has the states of the layers that keep one.
 #
@@ -67,7 +76,7 @@ record Model name="" chats=false harmony=false turn_start="" turn_middle="" turn
 # `next_piece` puts what the model says into `piece`. An answer has at most `most` tokens, and `said` counts them. `waiting` is a token that was
 # picked, but that the layers haven't seen, `read` is how many tokens the last question took, and `held` has the first bytes of a character that isn't whole yet.
 #
-# A model that thinks before it answers does so for longer with `effort` "medium" or "high". Only the answer goes into `piece`, but `most` and `said`
+# A model that thinks before it answers does so for longer with `effort` "medium" or "high". Gemma 4 only thinks with these two. Only the answer goes into `piece`, but `most` and `said`
 # count all tokens. `part` is what the model is saying now, and `channel` the name of its channel. `answer` has the tokens of the answer, and `asked_at` is how
 # many tokens came before the turn of the model.
 #
@@ -78,7 +87,7 @@ record Model name="" chats=false harmony=false turn_start="" turn_middle="" turn
 #
 # With a `form` from `json_form`, the answer is JSON that fits it. Set it before the question, which also tells the model about it. `form.done` says whether the
 # JSON is whole: without room for more tokens, it ends in the middle. `t.form = none` lets the model answer freely again.
-record Talk form:Form room=0 used=0 keys:[Kept] values:[Kept] memories:[Memory] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] promises:[Promise] kept_promises:[Promise] ahead:[number] helper:Helper on_card:CardTalk trouble=""
+record Talk form:Form room=0 used=0 reached=0 keys:[Kept] values:[Kept] memories:[Memory] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] promises:[Promise] kept_promises:[Promise] ahead:[number] helper:Helper on_card:CardTalk trouble=""
   word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] gated:[number] upped:[number] row:[number] entered:[number] flowed:[number] trust:[number] picked:[number] answered:[number] thought:[number] cos:[number] sin:[number]
   heat=0.0 few=40 enough=0.95 seed=1
   piece="" read=0 said=0 most=1000000000 waiting=-1 held="" effort="low" part=Part.all channel="" answer:[int] asked_at=0
@@ -137,6 +146,11 @@ fn open_model(path: text) -> Model or mistake
     m.turn_start = "<|start|>"
     m.turn_middle = "<|message|>"
     m.turn_end = "<|end|>"
+  else if contains(template, "<|turn>")
+    m.thoughts = true
+    m.speaker = "model"
+    m.turn_start = "<|turn>"
+    m.turn_end = "<turn|>"
   m.chats = m.turn_start != ""
   read_parts(g, m) else problem
     fail f"can't use `{path}`: {problem.message}"
@@ -232,7 +246,7 @@ fn ask_as(m: Model, t: Talk, who: text, question: text) or mistake
     push_all(all, t.answer)
   # The answer before this one hasn't got its end yet.
   end_turn(m, all)
-  add_turn(m, all, "user", question, "")
+  add_turn(m, all, "user", question, "", false)
   try tell_again(m, t, all)
 
 # Starts an answer to a whole conversation, whose last turn is usually that of the user. What `t` had before is forgotten, but a beginning that is the
@@ -242,6 +256,8 @@ fn ask_turns(m: Model, t: Talk, turns: [Turn]) or mistake
   if length(turns) == 0
     fail "there is nothing to answer, because the conversation has no turns."
   let all: [int] = []
+  if m.first >= 0
+    push(all, m.first)
   if m.harmony
     push(all, token_named(m, m.turn_start))
     # shortcut: the template also names today's date, and Noira can't tell it yet. Add it when it can.
@@ -251,31 +267,47 @@ fn ask_turns(m: Model, t: Talk, turns: [Turn]) or mistake
   let f = t.form
   if f
     shape = words_for(m, f)
-  if shape != "" and turns[0].who != "system"
-    add_turn(m, all, "system", "", shape)
+  let think = thinks_first(m, t)
+  if (shape != "" or think) and turns[0].who != "system"
+    add_turn(m, all, "system", "", shape, think)
     shape = ""
+    think = false
   for turn in turns
     if not contains(["system", "user", "assistant"], turn.who)
       fail f"`{turn.who}` can't speak in a conversation. `system`, `user` and `assistant` can."
     # The first turn is the system's, if the shape is still there.
-    add_turn(m, all, turn.who, turn.what, shape)
+    add_turn(m, all, turn.who, turn.what, shape, think)
     shape = ""
+    think = false
   try tell_again(m, t, all)
 
 fn check_chat(m: Model, t: Talk) or mistake
   if not m.chats or token_named(m, m.turn_start) < 0 or token_named(m, m.turn_end) < 0
     fail "this model has no chat, or one that doesn't work yet. `tell` works with every model."
-  if not m.harmony
+  if not m.harmony and not m.thoughts
     return
-  if token_named(m, "<|channel|>") < 0 or token_named(m, m.turn_middle) < 0
-    fail "this model has no chat, or one that doesn't work yet. `tell` works with every model."
+  let signs = ["<|channel|>", m.turn_middle]
+  if m.thoughts
+    signs = ["<|channel>", "<channel|>", "<|think|>"]
+  for sign in signs
+    if token_named(m, sign) < 0
+      fail "this model has no chat, or one that doesn't work yet. `tell` works with every model."
   if not contains(["low", "medium", "high"], t.effort)
     fail f"`{t.effort}` isn't an effort. `low`, `medium` and `high` are."
+
+# Whether the model is to think before it answers, where that is its choice.
+fn thinks_first(m: Model, t: Talk) -> bool
+  return m.thoughts and t.effort != "low"
 
 # Tells the whole conversation, and lets the model begin its turn.
 fn tell_again(m: Model, t: Talk, all: [int]) or mistake
   let before = length(all)
   add_start(m, all)
+  if m.thoughts and not thinks_first(m, t)
+    # A thought without words, so that the answer comes now.
+    push(all, token_named(m, "<|channel>"))
+    push_all(all, encode(m, "thought\n"))
+    push(all, token_named(m, "<channel|>"))
   if length(all) > t.room
     fail f"the conversation has room for {t.room} tokens, and this needs {length(all)}."
   let same = 0
@@ -291,9 +323,14 @@ fn tell_again(m: Model, t: Talk, all: [int]) or mistake
     let f = t.form
     if f
       f.next = [token_named(m, "<|channel|>")]
+  if m.thoughts
+    t.part = Part.answer
+    let f = t.form
+    if f and thinks_first(m, t)
+      f.next = [token_named(m, "<|channel>")]
 
-# `shape` says what the answer has to look like, in a turn of the system.
-fn add_turn(m: Model, all: [int], who: text, what: text, shape: text)
+# `shape` says what the answer has to look like, in a turn of the system. With `think`, that turn also lets Gemma 4 think.
+fn add_turn(m: Model, all: [int], who: text, what: text, shape: text, think: bool)
   if m.harmony and who == "assistant"
     add_signs_of_answer(m, all)
     push_all(all, encode(m, what))
@@ -310,8 +347,17 @@ fn add_turn(m: Model, all: [int], who: text, what: text, shape: text)
     if what != ""
       what += "\n\n"
     what += shape
+  if m.thoughts
+    what = trim(what)
+  if who == "assistant"
+    who = m.speaker
   push(all, token_named(m, m.turn_start))
-  add_speaker(m, all, who, what)
+  if think
+    push_all(all, encode(m, who + "\n"))
+    push(all, token_named(m, "<|think|>"))
+    push_all(all, encode(m, "\n" + what))
+  else
+    add_speaker(m, all, who, what)
   end_turn(m, all)
 
 fn end_turn(m: Model, all: [int])
@@ -322,6 +368,8 @@ fn end_turn(m: Model, all: [int])
 # What comes before an answer that was given already.
 fn add_signs_of_answer(m: Model, all: [int])
   add_start(m, all)
+  if not m.harmony
+    return
   push(all, token_named(m, "<|channel|>"))
   push_all(all, encode(m, "final"))
   push(all, token_named(m, m.turn_middle))
@@ -332,7 +380,7 @@ fn add_start(m: Model, all: [int])
   if m.harmony
     push_all(all, encode(m, "assistant"))
   else
-    add_speaker(m, all, "assistant", "")
+    add_speaker(m, all, m.speaker, "")
 
 # Works out the next piece of the answer. `false` when the answer is finished or there is no more room.
 fn next_piece(m: Model, t: Talk) -> bool
@@ -390,6 +438,15 @@ fn add_speaker(m: Model, all: [int], who: text, what: text)
 fn is_for_reader(m: Model, t: Talk, token: int) -> bool
   if t.part == Part.all
     return true
+  if m.thoughts
+    if token == token_named(m, "<|channel>")
+      t.part = Part.other
+    else if token == token_named(m, "<channel|>")
+      t.part = Part.answer
+    else if t.part == Part.answer and not is_sign(m, token)
+      push(t.answer, token)
+      return true
+    return false
   if token == token_named(m, "<|channel|>")
     t.part = Part.name
     t.channel = ""
@@ -407,10 +464,17 @@ fn is_for_reader(m: Model, t: Talk, token: int) -> bool
     return true
   return false
 
+# Whether a token is a sign such as the end of an answer, and no text.
+fn is_sign(m: Model, token: int) -> bool
+  return m.kinds[token] == 3 or m.kinds[token] == 4
+
 # `<|end|>` only ends a part of what gpt-oss says, and `<|call|>` asks for a tool, which nobody has here.
 fn is_end(m: Model, token: int) -> bool
   if m.harmony
     return token == m.end or contains(["<|return|>", "<|call|>", "<|endoftext|>"], m.names[token])
+  # `<|tool_response>` asks for what a tool says.
+  if m.thoughts
+    return token == m.end or contains(["<turn|>", "<eos>", "<|tool_response>"], m.names[token])
   return token == m.end or token == token_named(m, "<|im_end|>") or token == token_named(m, "<|endoftext|>")
 
 fn rest_of(t: Talk) -> bool

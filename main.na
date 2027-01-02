@@ -57,7 +57,7 @@ fn usage() -> text
   out += "\n  --seed 1      another number gives another answer, with --heat"
   out += "\n  --most 256    how many tokens an answer can have"
   out += "\n  --room 2048   how many tokens the whole conversation can have"
-  out += "\n  --effort low  how long a model that thinks does so before it answers: low, medium or high. That counts for --most too"
+  out += "\n  --effort low  how long a model that thinks does so before it answers: low, medium or high. With low, Gemma 4 doesn't think. That counts for --most too"
   out += "\n  --helper SMALL.gguf   a smaller model with the same tokens, which guesses what this one will say. The answer stays the same"
   out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
   out += "\n  --card        lets the graphics card do the work, through Vulkan. Weights in Q4_K_M, Q8_0 and MXFP4 stay small there"
@@ -115,7 +115,11 @@ fn options_in(words: [text]) -> Options or mistake
 
 fn info(m: neural.Model)
   print(f"{m.name}, {m.kind}")
-  print(f"{length(m.layers)} layers, {m.width} numbers for a word, {m.heads} heads that share {m.shared} keys")
+  let keys = f"{m.shared}"
+  for layer in m.layers
+    if layer.shared != 0 and layer.shared != m.shared
+      keys = f"{min(layer.shared, m.shared)} to {max(layer.shared, m.shared)}"
+  print(f"{length(m.layers)} layers, {m.width} numbers for a word, {m.heads} heads that share {keys} keys")
   print(f"{m.words} tokens, up to {m.longest} in a conversation")
   let sizes: {text: int} = {}
   for t in m.tables

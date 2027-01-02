@@ -9,7 +9,7 @@ fn limit_for(name: text) -> number
   return 0.001
 
 fn test_card_like_processor()
-  for name in ["f32", "f16", "experts"]
+  for name in ["f32", "f16", "experts", "gemma"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let card = neural.new_talk(model, 0)
     try neural.use_card(model, card)
@@ -17,7 +17,7 @@ fn test_card_like_processor()
 
 # So those formats are compared with the same weights as 32-bit numbers.
 fn test_packed_like_unpacked()
-  for name in ["q4_k_m", "q8_0", "experts-mxfp4"]
+  for name in ["q4_k_m", "q8_0", "experts-mxfp4", "gemma-q8_0", "gemma-q4_k_m"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let packed = neural.new_talk(model, 0)
     try neural.use_card(model, packed)
@@ -40,7 +40,7 @@ fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.
 
 # A room that was too large for the card before, and a text that is many times longer than the window of half of the layers. Its parts begin and end anywhere.
 fn test_long_conversation()
-  for name in ["f32", "experts"]
+  for name in ["f32", "experts", "gemma"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     model.longest = 40000
     let card = neural.new_talk(model, 0)
@@ -61,7 +61,7 @@ fn test_long_conversation()
 
 # Words that go through the card together have to give what they give one after the other.
 fn test_together_or_alone()
-  for name in ["f32", "q4_k_m", "q8_0", "experts", "experts-mxfp4"]
+  for name in ["f32", "q4_k_m", "q8_0", "experts", "experts-mxfp4", "gemma", "gemma-q4_k_m"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let all = neural.tokens_of(model, "the cat and the dog went up the hill")
     let together = neural.new_talk(model, 0)
@@ -75,7 +75,7 @@ fn test_together_or_alone()
       expect(abs(together.scores[i] - alone.scores[i]) < 0.001)
 
 fn test_answer_on_card()
-  for name in ["f16", "experts"]
+  for name in ["f16", "experts", "gemma"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     let answers: [text] = []
     for card in [false, true]

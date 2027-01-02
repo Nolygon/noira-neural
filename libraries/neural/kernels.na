@@ -6,8 +6,10 @@
 #
 # In a table for experts, all of them follow each other with `rows` each, and a word asks `asked` of them. With `apart`, each of these has numbers of its
 # own to multiply. Otherwise they share those of the word. `window` is how many words a head looks at, or 0 for all. With `small`, keys and
-# values are kept with 16 bits.
-record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 window=0 small=0
+# values are kept with 16 bits. The card keeps `slots` words of a layer, and a new one takes the place of the one so many words before. Each word has `angles`
+# angles, and those of this layer begin at `turns_at`. `normal` scales `several` rows of numbers for each word, and `after` is for the word at the end
+# of a layer.
+record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 window=0 small=0 slots=0 angles=0 turns_at=0 several=1 after=1.0
 record Now words=0 used=0
 
 bind plan: Plan at 0
@@ -346,7 +348,7 @@ bind lengths: [number] at 5
 
 # 16 numbers for each word, so that one word keeps more of the card busy. `normal` adds them up.
 compute fn measure(index: int)
-  if index >= now.words * 16
+  if index >= now.words * plan.several * 16
     return
   let wide = plan.columns // 4
   let size = (wide + 15) // 16
@@ -359,7 +361,7 @@ compute fn measure(index: int)
 
 compute fn normal(index: int)
   let wide = plan.columns // 4
-  if index >= wide * now.words
+  if index >= wide * now.words * plan.several
     return
   let sum = 0.0
   for i in 0..16
@@ -371,7 +373,7 @@ bind words: [vec4] at 3
 
 compute fn add_to(index: int)
   if index < plan.columns // 4 * now.words
-    words[index] = words[index] + added[index] * plan.scale
+    words[index] = (words[index] + added[index] * plan.scale) * plan.after
 
 bind all_words: [vec4] at 2
 bind last_word: [vec4] at 3
@@ -392,6 +394,14 @@ compute fn gate_words(index: int)
     return
   let g = gate_in[index]
   gate_out[index] = g / (vec4(1.0) + exp(-g)) * up_in[index]
+
+# The gate of Gemma, as `gated_bell` in `cpu.na`.
+compute fn gate_bell(index: int)
+  if index >= plan.columns // 4 * now.words
+    return
+  let g = gate_in[index]
+  let power = g * (g * g * 0.07135481 + 1.5957691)
+  gate_out[index] = g / (vec4(1.0) + exp(min(-power, vec4(80.0)))) * up_in[index]
 
 # The gate of gpt-oss, as `gated_clipped` in `cpu.na`.
 compute fn gate_clipped(index: int)
@@ -436,7 +446,8 @@ compute fn keep(index: int)
   let less = plan.each * plan.shared
   if index * 2 >= less * now.words
     return
-  let place = now.used * less // 2 + index
+  let word = index * 2 // less
+  let place = (now.used + word) % plan.slots * (less // 2) + index - word * (less // 2)
   let a = turned_key(index * 2)
   let b = turned_key(index * 2 + 1)
   if plan.small != 0
@@ -454,7 +465,7 @@ shader fn turned_key(index: int) -> number
   let a = index - i + first_of(i)
   let b = a + pick(plan.halves != 0, plan.each // 2, 1)
   let second = pick(plan.halves != 0, i >= plan.each // 2, i % 2 == 1)
-  return turned(key_in[a], key_in[b], turns[word * (plan.each // 2) + pair_of(i)], second)
+  return turned(key_in[a], key_in[b], turns[word * plan.angles + plan.turns_at + pair_of(i)], second)
 
 bind asked: [number] at 2
 bind asked_turned: [number] at 4
@@ -468,7 +479,7 @@ compute fn turn_query(index: int)
   let a = index - i + first_of(i)
   let b = a + pick(plan.halves != 0, plan.each // 2, 1)
   let second = pick(plan.halves != 0, i >= plan.each // 2, i % 2 == 1)
-  asked_turned[index] = turned(asked[a], asked[b], query_turns[index // all * (plan.each // 2) + pair_of(i)], second) * plan.scale
+  asked_turned[index] = turned(asked[a], asked[b], query_turns[index // all * plan.angles + plan.turns_at + pair_of(i)], second) * plan.scale
 
 bind query: [vec4] at 2
 bind key: [vec4] at 3
@@ -479,9 +490,13 @@ bind fits: [number] at 4
 shader fn window_start(word: int) -> int
   return pick(plan.window == 0, 0, max(0, now.used + word + 1 - plan.window))
 
-# 16 words before are a part, and the first part begins with the first word that any of the new words looks at. `parts_to_see` in `card.na` is the same.
+# 16 words before are a part, and the first part has the first word that any of the new words looks at. It begins at a multiple of 16, as `slots` is one
+# too. `parts_to_see` in `card.na` is the same.
+shader fn first_part() -> int
+  return window_start(0) // 16 * 16
+
 shader fn parts_seen() -> int
-  return (now.used + now.words - window_start(0) + 15) // 16
+  return (now.used + now.words - first_part() + 15) // 16
 
 # What a head has in `fits`: a number for each place, and then two for each part.
 shader fn fits_of_head() -> int
@@ -505,9 +520,11 @@ compute fn fit(index: int)
   let b = vec4(0.0)
   let c = vec4(0.0)
   let d = vec4(0.0)
+  let asks = index % heads_now * four
+  let begins = (first_part() + index // heads_now * 16) % plan.slots * wide + index % plan.heads * plan.shared // plan.heads * four
   for i in 0..four
-    let x = query[index % heads_now * four + i]
-    let k = (window_start(0) + index // heads_now * 16) * wide + index % plan.heads * plan.shared // plan.heads * four + i
+    let x = query[asks + i]
+    let k = begins + i
     a += four_fits(x, k, wide)
     b += four_fits(x, k + wide * 4, wide)
     c += four_fits(x, k + wide * 8, wide)
@@ -525,9 +542,11 @@ compute fn fit_small(index: int)
   let b = vec4(0.0)
   let c = vec4(0.0)
   let d = vec4(0.0)
+  let asks = index % heads_now * four
+  let begins = (first_part() + index // heads_now * 16) % plan.slots * wide + index % plan.heads * plan.shared // plan.heads * four
   for i in 0..four
-    let x = query[index % heads_now * four + i]
-    let k = (window_start(0) + index // heads_now * 16) * wide + index % plan.heads * plan.shared // plan.heads * four + i
+    let x = query[asks + i]
+    let k = begins + i
     a += four_small_fits(x, k, wide)
     b += four_small_fits(x, k + wide * 4, wide)
     c += four_small_fits(x, k + wide * 8, wide)
@@ -541,7 +560,7 @@ shader fn keep_fits(index: int, a: vec4, b: vec4, c: vec4, d: vec4)
   let part = index // heads_now
   let word = who // plan.heads
   let at = who * fits_of_head()
-  let first = window_start(0) + part * 16
+  let first = first_part() + part * 16
   let begin = max(first, window_start(word))
   let end = min(first + 16, now.used + word + 1)
   let top = -1000000000.0
@@ -593,6 +612,31 @@ compute fn learn(index: int)
   let sum = vec4(0.0)
   for i in window_start(word)..now.used + word + 1
     sum += value[i * wide + v] * (exp(fits_in[at + i] - top.x) * top.y)
+  learned[index] = sum
+
+# The same for a layer that keeps fewer words than the conversation has. Their places go round once, so there are two loops, which is faster than asking
+# for each word. `learn` would take 5% longer for each token with the second loop.
+compute fn learn_round(index: int)
+  let four = plan.each // 4
+  let who = index // four
+  let word = who // plan.heads
+  if word >= now.words
+    return
+  let head = who % plan.heads
+  let top = tops[who]
+  let at = who * fits_of_head()
+  let v = head * plan.shared // plan.heads * four + index % four
+  let wide = plan.shared * four
+  let sum = vec4(0.0)
+  let end = now.used + word + 1
+  let back = window_start(word) // plan.slots * plan.slots
+  let round = min(end, back + plan.slots)
+  let at_first = v - back * wide
+  let at_second = v - round * wide
+  for i in window_start(word)..round
+    sum += value[i * wide + at_first] * (exp(fits_in[at + i] - top.x) * top.y)
+  for i in round..end
+    sum += value[i * wide + at_second] * (exp(fits_in[at + i] - top.x) * top.y)
   learned[index] = sum
 
 compute fn learn_small(index: int)

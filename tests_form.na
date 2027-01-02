@@ -111,6 +111,15 @@ fn test_nonsense_experts_8_more()
 fn test_nonsense_experts_9()
   try nonsense("experts-mxfp4", 8, 1)
 
+fn test_nonsense_gemma_1()
+  try nonsense("gemma-q8_0", 0, 3)
+
+fn test_nonsense_gemma_2()
+  try nonsense("gemma-q8_0", 3, 3)
+
+fn test_nonsense_gemma_3()
+  try nonsense("gemma-q8_0", 6, 3)
+
 # Only some of the nine schemas at a time, because a test may take a minute, and a Mac has one core and no fast math for this.
 fn nonsense(name: text, from: int, count: int) or mistake
   try nonsense_of(name, from, count, 0, 25)
@@ -160,8 +169,10 @@ fn nonsense_of(name: text, from: int, count: int, first_seed: int, end_seed: int
 # The text of a token.
 fn plain(m: neural.Model, token: int) -> text
   let name = m.names[token]
-  if m.kinds[token] == 3
+  if m.kinds[token] == 3 or m.kinds[token] == 4
     return name
+  if m.cut == neural.Cut.gemma
+    return replace(name, "▁", " ")
   let out: [int] = []
   let at = 0
   while at < length(name)
@@ -254,7 +265,7 @@ fn numbers_to(count: int) -> [text]
 # The model gets to read the schema, and guesses change nothing.
 fn test_told_and_guesses()
   let schema = "{\"type\":\"array\",\"maxItems\":9,\"items\":{\"enum\":[\"the cat\",\"the dog\"]}}"
-  for name in ["q8_0", "experts"]
+  for name in ["q8_0", "experts", "gemma-q8_0"]
     let model = try neural.open_model(f"tests/{name}.gguf")
     for heat in [0.0, 1.0]
       let answers: [text] = []
@@ -271,7 +282,7 @@ fn test_told_and_guesses()
         if model.harmony
           expect(contains(told, "<|message|># Instructions\n\nbe a cat\n\n# Response Formats\n\n## pets\n\n// two\n// lines\n" + schema + "<|end|>"))
         else
-          expect(contains(told, "be a cat\n\nAnswer only with JSON that fits this schema:\n" + schema + "<|im_end|>"))
+          expect(contains(told, "be a cat\n\nAnswer only with JSON that fits this schema:\n" + schema + model.turn_end))
         let all = ""
         while neural.next_piece(model, talk)
           all += talk.piece

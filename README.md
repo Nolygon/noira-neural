@@ -33,7 +33,7 @@ Programs that speak OpenAI's API can then use `http://127.0.0.1:8080/v1`, on thi
 curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"What is the capital of France?"}]}'
 ```
 
-It has `GET /health`, `GET /v1/models` and `POST /v1/chat/completions` with `messages` (texts), `temperature`, `top_p`, `seed`, `max_tokens`, `max_completion_tokens`, `reasoning_effort` (low, medium or high, for gpt-oss), `response_format`, `stream` and `stream_options.include_usage`. Tools, images, `stop` and the like get a 400 that says so. `--room` and `--card` work as above.
+It has `GET /health`, `GET /v1/models` and `POST /v1/chat/completions` with `messages` (texts), `temperature`, `top_p`, `seed`, `max_tokens`, `max_completion_tokens`, `reasoning_effort` (low, medium or high, for gpt-oss and Gemma 4), `response_format`, `stream` and `stream_options.include_usage`. Tools, images, `stop` and the like get a 400 that says so. `--room` and `--card` work as above.
 
 - With `response_format` of the type `json_object` or `json_schema`, the answer is always JSON that can be read, and with a schema it fits that. Only when `finish_reason` is `length` did the answer run out of tokens, and then its JSON isn't whole. A model that thinks may not even have begun it.
 - A schema can use `type`, also a list of types, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum` and `const` without objects or lists in them, and `anyOf`. It has an object or a list at the top, up to 20 levels, 5,000 parts and 1,000 fixed values. Anything else that would change which answers are right, such as `$ref`, `pattern` or `minimum`, gets a 400. The properties come in the order of the schema, `strict` makes no difference, and `additionalProperties` is allowed unless the schema says `false`.
@@ -60,7 +60,7 @@ fn main()
 
 `talk.heat = 0.7` makes answers differ, and `talk.seed` chooses which one you get. `neural.ask_turns` answers a whole conversation with its system text, questions and earlier answers.
 
-gpt-oss thinks before it answers. `next_piece` only gives the answer, so the first piece can take a while. `talk.effort` is "low", "medium" or "high", and `talk.most` also counts the thoughts.
+gpt-oss thinks before it answers. `next_piece` only gives the answer, so the first piece can take a while. `talk.effort` is "low", "medium" or "high", and `talk.most` also counts the thoughts. Gemma 4 works the same, but doesn't think at all with "low".
 
 To get JSON, set a form before the question. An empty schema stands for any JSON object:
 
@@ -77,9 +77,9 @@ The comments in [neural.na](libraries/neural/neural.na) describe every function.
 | | |
 |---|---|
 | Files | GGUF, version 2 and 3. The weights stay in the file, and the system only loads what is used |
-| Models | The kinds `llama`, `qwen2`, `granitehybrid`, which mixes Mamba 2 with attention, and `gpt-oss`, whose layers have several experts. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M, [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) and [gpt-oss 20B](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF), which needs about 12 GB of free memory, or of a graphics card with `--card` |
+| Models | The kinds `llama`, `qwen2`, `granitehybrid`, which mixes Mamba 2 with attention, `gpt-oss`, whose layers have several experts, and `gemma4` for texts, in the sizes 12B and 31B. Gemma 4 E2B, E4B and 26B-A4B are refused for now. Tried with Qwen2.5 0.5B and 1.5B, SmolLM2 135M, [Granite 4.0 H 350M](https://huggingface.co/ibm-granite/granite-4.0-h-350m-GGUF) and [gpt-oss 20B](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF), which needs about 12 GB of free memory, or of a graphics card with `--card`, and Gemma 4 12B in Q4_K_M, which needs about 9 GB |
 | Weights | 32 and 16 bits, 8 bits as `Q8_0`, 4 bits as `Q4_0`, files with `Q4_K_M` in their name, which mix `Q4_K`, `Q6_K` and sometimes `Q5_0`, and `MXFP4`, in which gpt-oss comes |
-| Tokens | The ways of Qwen 2, SmolLM, Granite 4 and GPT-4o. Models that cut text in another way, such as Llama 3, are refused for now |
+| Tokens | The ways of Qwen 2, SmolLM, Granite 4, GPT-4o and Gemma 4. Models that cut text in another way, such as Llama 3, are refused for now |
 | Devices | The processor, with all its cores on Windows and Linux for x64, and one core elsewhere. With `--card`, a graphics card through Vulkan, except for models that keep a state. Weights in Q4_K, Q6_K, Q8_0 and MXFP4 stay as small there as in the file, and others take 32 bits each. Before anything goes there, it checks whether the card has enough memory, and otherwise says how long a conversation would fit. gpt-oss 20B with `--room 32768` takes about 13 GB there |
 
 A file that it can't use gets a message that says why.

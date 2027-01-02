@@ -38,17 +38,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      # Noira is private, so this needs the secret NOLYGON_READ: a token that can only read the contents of repositories.
       - uses: actions/checkout@v7
         with:
           repository: Nolygon/Noira
           ref: ${{ env.NOIRA_COMMIT }}
-          token: ${{ secrets.NOLYGON_READ }}
           persist-credentials: false
           path: build/source
       - name: Build Noira 0.3.232
         env:
-          GH_TOKEN: ${{ secrets.NOLYGON_READ }}
+          # gh wants a token, also for what anyone can read.
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release download compiler-v0.3.59 --repo Nolygon/Noira --pattern "${{ matrix.file }}" --output build/old.exe
           # Windows has only the first of these, and Macs only the second.

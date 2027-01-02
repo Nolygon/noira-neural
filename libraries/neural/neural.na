@@ -17,7 +17,7 @@ use curves
 use guess
 use card
 
-const version = "0.0.34"
+const version = "0.0.35"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 llama3 smollm gpt4o

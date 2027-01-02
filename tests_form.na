@@ -73,28 +73,46 @@ fn obeys(j: json.Json, at: int, s: json.Json, rule: int) -> bool
   return true
 
 fn test_nonsense_plain_1()
-  try nonsense("q8_0", 0)
+  try nonsense("q8_0", 0, 3)
 
 fn test_nonsense_plain_2()
-  try nonsense("q8_0", 3)
+  try nonsense("q8_0", 3, 3)
 
 fn test_nonsense_plain_3()
-  try nonsense("q8_0", 6)
+  try nonsense("q8_0", 6, 3)
 
 fn test_nonsense_experts_1()
-  try nonsense("experts-mxfp4", 0)
+  try nonsense("experts-mxfp4", 0, 1)
 
 fn test_nonsense_experts_2()
-  try nonsense("experts-mxfp4", 3)
+  try nonsense("experts-mxfp4", 1, 1)
 
 fn test_nonsense_experts_3()
-  try nonsense("experts-mxfp4", 6)
+  try nonsense("experts-mxfp4", 2, 1)
 
-# Three of the nine schemas at a time, because a test may take a minute, and a Mac has one core for this.
-fn nonsense(name: text, from: int) or mistake
+fn test_nonsense_experts_4()
+  try nonsense("experts-mxfp4", 3, 1)
+
+fn test_nonsense_experts_5()
+  try nonsense("experts-mxfp4", 4, 1)
+
+fn test_nonsense_experts_6()
+  try nonsense("experts-mxfp4", 5, 1)
+
+fn test_nonsense_experts_7()
+  try nonsense("experts-mxfp4", 6, 1)
+
+fn test_nonsense_experts_8()
+  try nonsense("experts-mxfp4", 7, 1)
+
+fn test_nonsense_experts_9()
+  try nonsense("experts-mxfp4", 8, 1)
+
+# Only some of the nine schemas at a time, because a test may take a minute, and a Mac has one core and no fast math for this.
+fn nonsense(name: text, from: int, count: int) or mistake
   let model = try neural.open_model(f"tests/{name}.gguf")
   let talk = neural.new_talk(model, 0)
-  for schema in slice(schemas(), from, from + 3)
+  for schema in slice(schemas(), from, from + count)
     let s = try json.read_json(schema)
     let whole = 0
     for seed in 0..25

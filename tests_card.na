@@ -29,9 +29,10 @@ fn test_packed_like_unpacked()
 
 fn both_say_the_same(model: neural.Model, one: neural.Talk, other_model: neural.Model, other: neural.Talk, limit: number) or mistake
   let all = neural.tokens_of(model, "the cat and the dog went up the hill to look at the sea, and then the cat went home again")
-  expect(length(all) > 34)
-  # Several words together, then one alone, then the rest.
-  for part in [slice(all, 0, 33), [all[33]], slice(all, 34, length(all))]
+  while length(all) < 160
+    push_all(all, copy(all))
+  # Several words together, which are more than a tile of 64, then one alone, then the rest.
+  for part in [slice(all, 0, 100), [all[100]], slice(all, 101, 150)]
     try neural.tell_tokens(model, one, part)
     try neural.tell_tokens(other_model, other, part)
     expect(one.used == other.used and one.told == other.told)

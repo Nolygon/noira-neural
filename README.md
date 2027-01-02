@@ -112,6 +112,16 @@ The question has about 280 tokens, and 32 are written. For Granite it has 225, b
 
 These numbers are without guesses. By default, the program also guesses the next tokens from what was said before, and checks several of them together. It measures itself how often such guesses are right and what checking them takes, and stops where it doesn't pay. The answer stays exactly the same. A model that keeps a state, such as Granite 4.0 H, can't take back a wrong guess, so it gets none. With Qwen2.5 0.5B on 4 cores, repeating a text with corrections went 1.65 times as fast, code about 6% faster, and a story 2% slower. llama.cpp can guess as well, but that isn't compared here.
 
+On a graphics card, llama.cpp is still much faster, above all at reading. Tokens in a second on a GeForce RTX 4070 Ti SUPER in a PC with Windows, noira-neural first, then llama.cpp b13880 with Vulkan:
+
+| Model | Reading 280 | Reading 10,000 | Writing |
+|---|---|---|---|
+| Qwen2.5 1.5B, Q4_K_M | 3,048 / 15,014 | 2,560 / 18,010 | 152 / 420 |
+| Gemma 4 12B, Q4_K_M | 479 / 2,691 | 504 / 3,491 | 38 / 75 |
+| gpt-oss 20B, MXFP4 | 1,431 / 4,668 | 1,198 / 6,599 | 109 / 190 |
+
+Both wrote 64 tokens: noira-neural after a text of 560, and llama.cpp in `llama-bench` from an empty conversation. After 10,000 tokens, noira-neural writes 98, 35 and 80. llama.cpp's numbers for gpt-oss changed a lot between runs: it wrote 64 to 190, and the table has its best ones. It uses the matrix units of the card, which shaders in Noira can't reach yet.
+
 With `--helper SMALL.gguf`, a smaller model with the same tokens guesses too, which also keeps the answer. Qwen2.5 0.5B helped Qwen2.5 1.5B to write code about 15 to 20% faster, and a story about 10% slower. It is meant for larger models, which weren't tried yet.
 
 ### And PyTorch?

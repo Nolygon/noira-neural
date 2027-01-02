@@ -1,16 +1,15 @@
 # What the graphics card works out for a language model. Each kernel gets `plan`, which stays the same, and `now`, which says what is new: how many
-# words go through together, and how many were there before.
+# words go through together, and how many were there before. Many words look back in slices, and `first` is where the slice begins among the new ones.
 #
 # The numbers of the words follow each other, as for the processor.
-
 #
 # In a table for experts, all of them follow each other with `rows` each, and a word asks `asked` of them. With `apart`, each of these has numbers of its
-# own to multiply. Otherwise they share those of the word. `window` is how many words a head looks at, or 0 for all. With `small`, keys and
-# values are kept with 16 bits. The card keeps `slots` words of a layer, and a new one takes the place of the one so many words before. Each word has `angles`
-# angles, and those of this layer begin at `turns_at`. `normal` scales `several` rows of numbers for each word, and `after` is for the word at the end
-# of a layer.
-record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 window=0 small=0 slots=0 angles=0 turns_at=0 several=1 after=1.0
-record Now words=0 used=0
+# own to multiply. Otherwise they share those of the word. `experts` is how many there are when those who ask one stand in `line`. `window` is how many
+# words a head looks at, or 0 for all. With `small`, keys and values are kept with 16 bits. The card keeps `slots` words of a layer, and a new one takes the
+# place of the one so many words before. Each word has `angles` angles, and those of this layer begin at `turns_at`. `normal` scales `several` rows of
+# numbers for each word, and `after` is for the word at the end of a layer.
+record Plan rows=0 columns=0 heads=0 shared=0 each=0 room=0 halves=0 scale=1.0 epsilon=0.0 asked=1 apart=1 experts=0 window=0 small=0 slots=0 angles=0 turns_at=0 several=1 after=1.0
+record Now words=0 used=0 first=0
 
 bind plan: Plan at 0
 bind now: Now at 1
@@ -24,31 +23,12 @@ shader fn number_of_half(bits: int) -> number
 
 bind table: [ivec4] at 2
 bind from: [vec4] at 3
-bind sums: [number] at 4
+bind sizes: [int] at 4
 bind bias: [number] at 5
 bind to: [number] at 6
 
-# A row of a table times a word. 256 weights with 4 bits are 9 times 16 bytes, as in the file.
-compute fn times_q4_k(index: int)
-  if index >= plan.rows * now.words
-    return
-  let row = index % plan.rows
-  let word = index // plan.rows
-  let parts = plan.columns // 256
-  let total = bias[row]
-  for s in 0..parts
-    total += part_of_q4_k((row * parts + s) * 9, (word * parts + s) * 64, (word * parts + s) * 8)
-  to[index] = total
-
-# The same for one part of a row, so that a single word keeps more of the card busy. `gather` adds the parts up.
-compute fn split_q4_k(index: int)
-  let parts = plan.columns // 256
-  if index < plan.rows * parts
-    let s = index % parts
-    to[index] = part_of_q4_k(index * 9, s * 64, s * 8)
-
 # What 256 weights with 4 bits give.
-shader fn part_of_q4_k(at: int, x: int, lows: int) -> number
+shader fn part_of_q4_k(at: int, x: int) -> number
   let head = table[at]
   let sum = 0.0
   let less = 0.0
@@ -57,17 +37,25 @@ shader fn part_of_q4_k(at: int, x: int, lows: int) -> number
     let b = table[at + 2 + j * 2]
     let low = 0.0
     let high = 0.0
+    let lows = vec4(0.0)
+    let highs = vec4(0.0)
     for i in 0..4
       let p = pick_one(a, i)
       let q = pick_one(b, i)
-      low += dot(four_low(p), from[x + j * 16 + i]) + dot(four_low(q), from[x + j * 16 + 4 + i])
-      high += dot(four_low(shift_right(p, 4)), from[x + j * 16 + 8 + i]) + dot(four_low(shift_right(q, 4)), from[x + j * 16 + 12 + i])
+      let x0 = from[x + j * 16 + i]
+      let x1 = from[x + j * 16 + 4 + i]
+      let x2 = from[x + j * 16 + 8 + i]
+      let x3 = from[x + j * 16 + 12 + i]
+      low += dot(four_low(p), x0) + dot(four_low(q), x1)
+      high += dot(four_low(shift_right(p, 4)), x2) + dot(four_low(shift_right(q, 4)), x3)
+      lows += x0 + x1
+      highs += x2 + x3
     let size0 = size_at(head.y, head.w, j * 2)
     let size1 = size_at(head.y, head.w, j * 2 + 1)
     let least0 = size_at(head.z, shift_right(head.w, 4), j * 2)
     let least1 = size_at(head.z, shift_right(head.w, 4), j * 2 + 1)
     sum += low * number(size0) + high * number(size1)
-    less += sums[lows + j * 2] * number(least0) + sums[lows + j * 2 + 1] * number(least1)
+    less += dot(lows, vec4(1.0)) * number(least0) + dot(highs, vec4(1.0)) * number(least1)
   return sum * number_of_half(bit_and(head.x, 65535)) - less * number_of_half(bit_and(shift_right(head.x, 16), 65535))
 
 shader fn pick_one(v: ivec4, i: int) -> int
@@ -81,63 +69,28 @@ shader fn size_at(first: int, last: int, i: int) -> int
   let by = i % 4 * 8
   return pick(i < 4, bit_and(shift_right(first, by), 63), bit_or(bit_and(shift_right(last, by), 15), bit_and(shift_right(shift_right(first, by), 2), 48)))
 
-bind ints: [int] at 2
-
-# 256 weights with 6 bits are 53 ints here: 128 bytes with the low halves, 64 with the high bits, 16 sizes, and the step.
-compute fn times_q6_k(index: int)
-  if index >= plan.rows * now.words
-    return
-  let row = index % plan.rows
-  let word = index // plan.rows
-  let parts = plan.columns // 256
-  let total = bias[row]
-  for s in 0..parts
-    total += part_of_q6_k((row * parts + s) * 53, (word * parts + s) * 64)
-  to[index] = total
-
-compute fn split_q6_k(index: int)
-  let parts = plan.columns // 256
-  if index < plan.rows * parts
-    to[index] = part_of_q6_k(index * 53, index % parts * 64)
-
-bind parts_in: [number] at 2
-bind start: [number] at 3
-bind whole: [number] at 4
-
-compute fn gather(index: int)
-  if index >= plan.rows
-    return
-  let parts = parts_in_row()
-  let total = start[index]
-  for s in 0..parts
-    total += parts_in[index * parts + s]
-  whole[index] = total
-
-# What 256 weights with 6 bits give.
-shader fn part_of_q6_k(at: int, x: int) -> number
+# What 256 weights with 6 bits give. They are 13 times 16 bytes, and their size is in `sizes`.
+shader fn part_of_q6_k(block: int, x: int) -> number
+  let at = block * 13
+  let steps = table[at + 12]
   let sum = 0.0
   for b in 0..16
-    let low = at + b // 8 * 16 + b % 4 * 4
-    let high = at + 32 + b // 8 * 8 + b % 2 * 4
+    let low = table[at + b // 8 * 4 + b % 4]
+    let high = table[at + 8 + b // 8 * 2 + b % 2]
     let by = b % 8 // 4 * 4
     let more = b % 8 // 2 * 2
     let part = 0.0
     for i in 0..4
-      let p = shift_right(ints[low + i], by)
-      let q = shift_right(ints[high + i], more)
-      part += dot(four_low(p) + four_high(q) - vec4(32.0), from[x + b * 4 + i])
-    let size = shift_right(shift_left(ints[at + 48 + b // 4], 24 - b % 4 * 8), 24)
-    sum += part * number(size)
-  return sum * number_of_half(ints[at + 52])
+      part += dot(four_low(shift_right(pick_one(low, i), by)) + four_high(shift_right(pick_one(high, i), more)) - vec4(32.0), from[x + b * 4 + i])
+    sum += part * number(shift_right(shift_left(pick_one(steps, b // 4), 24 - b % 4 * 8), 24))
+  return sum * half_size(block)
+
+shader fn half_size(block: int) -> number
+  return number_of_half(bit_and(shift_right(sizes[block // 2], block % 2 * 16), 65535))
 
 shader fn four_high(n: int) -> vec4
   return vec4(number(bit_and(n, 3)), number(bit_and(shift_right(n, 8), 3)), number(bit_and(shift_right(n, 16), 3)), number(bit_and(shift_right(n, 24), 3))) * 16.0
 
-# How many parts with 256 weights or fewer a row has.
-shader fn parts_in_row() -> int
-  return (plan.columns + 255) // 256
-
-bind sizes: [int] at 4
 bind chosen: [int] at 7
 
 # Row `index` of a table for experts times a word. The first rows are for the first expert that the first word asks, and then comes the next one. A table
@@ -149,42 +102,6 @@ shader fn row_asked(index: int) -> int
 shader fn from_asked(index: int) -> int
   let which = index // plan.rows
   return pick(plan.apart != 0, which, which // plan.asked) * (plan.columns // 4)
-
-# 64 rows for all who ask, and then the next 64. Words often ask the same expert, and its rows are still near the card's processors then.
-compute fn ask_mxfp4(index: int)
-  let asks = plan.asked * now.words
-  let r = index // 64 // asks * 64 + index % 64
-  if r >= plan.rows
-    return
-  let which = index // 64 % asks * plan.rows + r
-  let row = row_asked(which)
-  let blocks = plan.columns // 32
-  to[which] = bias[row] + part_of_mxfp4(row * blocks, from_asked(which), blocks)
-
-compute fn split_mxfp4(index: int)
-  let parts = parts_in_row()
-  let which = index // parts
-  if which >= plan.rows * plan.asked
-    return
-  let first = index % parts * 8
-  let blocks = plan.columns // 32
-  to[index] = part_of_mxfp4(row_asked(which) * blocks + first, from_asked(which) + first * 8, min(8, blocks - first))
-
-compute fn ask_q8_0(index: int)
-  if index >= plan.rows * plan.asked * now.words
-    return
-  let row = row_asked(index)
-  let blocks = plan.columns // 32
-  to[index] = bias[row] + part_of_q8_0(row * blocks, from_asked(index), blocks)
-
-compute fn split_q8_0(index: int)
-  let parts = parts_in_row()
-  let which = index // parts
-  if which >= plan.rows * plan.asked
-    return
-  let first = index % parts * 8
-  let blocks = plan.columns // 32
-  to[index] = part_of_q8_0(row_asked(which) * blocks + first, from_asked(which) + first * 8, min(8, blocks - first))
 
 # Blocks with 32 weights of 4 bits each. `mx.na` explains them, and `sizes` has their bytes with the power of 2.
 shader fn part_of_mxfp4(at: int, x: int, blocks: int) -> number
@@ -225,46 +142,392 @@ shader fn part_of_q8_0(at: int, x: int, blocks: int) -> number
 shader fn four_signed(n: int) -> vec4
   return vec4(number(shift_right(shift_left(n, 24), 24)), number(shift_right(shift_left(n, 16), 24)), number(shift_right(shift_left(n, 8), 24)), number(shift_right(n, 24)))
 
-bind asked_start: [number] at 3
-bind asked_whole: [number] at 4
-bind asked_chosen: [int] at 5
-
-# Adds up the parts of `split_mxfp4`, `split_q8_0` and `split_plain`.
-compute fn gather_asked(index: int)
-  if index >= plan.rows * plan.asked
-    return
-  let parts = parts_in_row()
-  let total = asked_start[asked_chosen[index // plan.rows] * plan.rows + index % plan.rows]
-  for s in 0..parts
-    total += parts_in[index * parts + s]
-  asked_whole[index] = total
-
 bind weights_in: [vec4] at 2
 
-compute fn ask_plain(index: int)
-  if index >= plan.rows * plan.asked * now.words
-    return
-  let row = row_asked(index)
-  let wide = plan.columns // 4
-  let x = from_asked(index)
-  let total = bias[row]
-  for i in 0..wide
-    total += dot(weights_in[row * wide + i], from[x + i])
-  to[index] = total
+shared row_parts: [number] of 128
 
-compute fn split_plain(index: int)
-  let parts = parts_in_row()
-  let which = index // parts
-  if which >= plan.rows * plan.asked
+record RowPart row=0 begin=0 end=0
+
+# A table times a single word. A group takes 4 rows, each in 32 pieces, and adds the pieces up in the end. A piece has some parts of `size` weights. The 4 next to
+# each other need the same numbers of the word, which the card then reads only once.
+shader fn part_at(index: int, size: int) -> RowPart
+  let row = index // 128 * 4 + index % 4
+  if row >= plan.rows * plan.asked
+    return RowPart()
+  let parts = (plan.columns + size - 1) // size
+  let some = (parts + 31) // 32
+  let begin = min(index % 128 // 4 * some, parts)
+  return RowPart(row=row, begin=begin, end=min(begin + some, parts))
+
+shader fn keep_row(index: int)
+  let me = index % 128
+  let row = index // 128 * 4 + me
+  if me >= 4 or row >= plan.rows * plan.asked
     return
-  let first = index % parts * 64
-  let wide = plan.columns // 4
-  let row = row_asked(which)
-  let x = from_asked(which)
+  let sum = bias[row_asked(row)]
+  for i in 0..32
+    sum += row_parts[i * 4 + me]
+  to[row] = sum
+
+compute fn row_q4_k(index: int) of 128
+  let p = part_at(index, 256)
   let sum = 0.0
-  for i in first..min(wide, first + 64)
-    sum += dot(weights_in[row * wide + i], from[x + i])
-  to[index] = sum
+  for part in p.begin..p.end
+    sum += part_of_q4_k((p.row * (plan.columns // 256) + part) * 9, part * 64)
+  row_parts[index % 128] = sum
+  wait_for_group()
+  keep_row(index)
+
+compute fn row_q6_k(index: int) of 128
+  let p = part_at(index, 256)
+  let sum = 0.0
+  for part in p.begin..p.end
+    sum += part_of_q6_k(p.row * (plan.columns // 256) + part, part * 64)
+  row_parts[index % 128] = sum
+  wait_for_group()
+  keep_row(index)
+
+compute fn row_mxfp4(index: int) of 128
+  let p = part_at(index, 96)
+  let sum = 0.0
+  for part in p.begin..p.end
+    sum += part_of_mxfp4(row_asked(p.row) * (plan.columns // 32) + part * 3, from_asked(p.row) + part * 24, min(3, plan.columns // 32 - part * 3))
+  row_parts[index % 128] = sum
+  wait_for_group()
+  keep_row(index)
+
+compute fn row_q8_0(index: int) of 128
+  let p = part_at(index, 96)
+  let sum = 0.0
+  for part in p.begin..p.end
+    sum += part_of_q8_0(row_asked(p.row) * (plan.columns // 32) + part * 3, from_asked(p.row) + part * 24, min(3, plan.columns // 32 - part * 3))
+  row_parts[index % 128] = sum
+  wait_for_group()
+  keep_row(index)
+
+compute fn row_plain(index: int) of 128
+  let p = part_at(index, 96)
+  let sum = 0.0
+  for part in p.begin..p.end
+    for i in part * 24..min(plan.columns // 4, part * 24 + 24)
+      sum += dot(weights_in[row_asked(p.row) * (plan.columns // 4) + i], from[from_asked(p.row) + i])
+  row_parts[index % 128] = sum
+  wait_for_group()
+  keep_row(index)
+
+bind line: [int] at 7
+bind tiles: [ivec4] at 8
+
+# Many words at once, in the way of `multiply_small_blocks` in LEM. A group takes 64 rows of a table and up to 64 words. It unpacks 16 columns of these rows
+# once, into memory that its rounds share, next to as many numbers of the words. Each round multiplies 4 rows by 4 words with them, while the next 16 columns
+# come. Each `vec4` has one column of four rows, or of four words. With `dot` and four columns of one row, this would take 8 times as long.
+#
+# Without experts, the words come in their order. With experts, `line` has all that ask the same one behind each other, and `tiles` says for each tile which
+# expert it is, where its part of the line begins, and how many are in it.
+shared tile_rows: [vec4] of 512
+shared tile_words: [vec4] of 512
+
+record Tile me=0 first_row=0 expert=0 first=0 count=0
+record TileSums first:vec4 second:vec4 third:vec4 fourth:vec4
+
+# The most tiles that the words of now need. Each expert can have one that isn't full. `tiles_for` in `card.na` is the same.
+shader fn tiles_now() -> int
+  return pick(plan.experts == 0, (now.words + 63) // 64, now.words * plan.asked // 64 + plan.experts)
+
+shader fn tile_at(index: int) -> Tile
+  let all = tiles_now()
+  let tile = index // 256 % all
+  let t = Tile(me=index % 256, first_row=index // 256 // all * 64, first=tile * 64, count=min(64, now.words - tile * 64))
+  if plan.experts > 0
+    let what = tiles[tile]
+    t.expert = what.x
+    t.first = what.y
+    t.count = what.z
+  return t
+
+# Which one is number `i` in a tile: a word, or with experts one of those that a word asks.
+shader fn who_asks(t: Tile, i: int) -> int
+  if plan.experts > 0
+    return line[t.first + i]
+  return t.first + i
+
+shader fn place_of(me: int, half: int) -> int
+  return half * 256 + me % 4 * 64 + me // 4
+
+shader fn keep_turned(of_words: bool, at: int, a: vec4, b: vec4, c: vec4, d: vec4)
+  let p = vec4(a.x, b.x, c.x, d.x)
+  let q = vec4(a.y, b.y, c.y, d.y)
+  let r = vec4(a.z, b.z, c.z, d.z)
+  let s = vec4(a.w, b.w, c.w, d.w)
+  if of_words
+    tile_words[at] = p
+    tile_words[at + 16] = q
+    tile_words[at + 32] = r
+    tile_words[at + 48] = s
+  else
+    tile_rows[at] = p
+    tile_rows[at + 16] = q
+    tile_rows[at + 32] = r
+    tile_rows[at + 48] = s
+
+shader fn fetch_words(t: Tile, column: int, half: int)
+  if t.me >= 64 and t.me < 128
+    let me = t.me - 64
+    let i = me // 4 * 4
+    let c = column + me % 4 * 4
+    if i < t.count
+      keep_turned(true, place_of(me, half), from_word(t, i, c), from_word(t, i + 1, c), from_word(t, i + 2, c), from_word(t, i + 3, c))
+
+shader fn from_word(t: Tile, i: int, column: int) -> vec4
+  if i >= t.count
+    return vec4(0.0)
+  let who = who_asks(t, i)
+  return from[(pick(plan.apart != 0, who, who // plan.asked) * plan.columns + column) // 4]
+
+# Rounds next to each other have the same words, so that those without any leave the card to others.
+shader fn add_tile(s: TileSums, me: int, count: int, half: int)
+  add_columns(s, me, count, half, 16)
+
+shader fn add_columns(s: TileSums, me: int, count: int, half: int, columns: int)
+  let row = me % 16
+  let word = me // 16
+  if word * 4 >= count
+    return
+  for k in 0..columns
+    let at = (half * 16 + k) * 16
+    let a = tile_rows[at + row]
+    let x = tile_words[at + word]
+    s.first += a * x.x
+    s.second += a * x.y
+    s.third += a * x.z
+    s.fourth += a * x.w
+
+shader fn keep_tile(t: Tile, s: TileSums)
+  let row = t.first_row + t.me % 16 * 4
+  let i = t.me // 16 * 4
+  keep_rows(t, i, row, s.first)
+  keep_rows(t, i + 1, row, s.second)
+  keep_rows(t, i + 2, row, s.third)
+  keep_rows(t, i + 3, row, s.fourth)
+
+shader fn keep_rows(t: Tile, i: int, row: int, sum: vec4)
+  if i >= t.count
+    return
+  let at = who_asks(t, i) * plan.rows
+  for r in 0..4
+    if row + r < plan.rows
+      to[at + row + r] = pick(r < 2, pick(r == 0, sum.x, sum.y), pick(r == 2, sum.z, sum.w)) + bias[t.expert * plan.rows + row + r]
+
+bind ints: [int] at 2
+
+# Four weights of a row, from a column that is a multiple of 4.
+shader fn weights_q4_k(row: int, column: int) -> vec4
+  let block = (row * plan.columns + column) // 256 * 9
+  let head = table[block]
+  let part = column % 256 // 32
+  let size = number(size_at(head.y, head.w, part)) * number_of_half(bit_and(head.x, 65535))
+  let least = number(size_at(head.z, shift_right(head.w, 4), part)) * number_of_half(bit_and(shift_right(head.x, 16), 65535))
+  let n = pick_one(table[block + 1 + part // 2 * 2 + column % 32 // 16], column % 16 // 4)
+  return four_low(shift_right(n, part % 2 * 4)) * size - vec4(least)
+
+shader fn fetch_q4_k(t: Tile, column: int, half: int)
+  let row = t.first_row + t.me // 4 * 4
+  if t.me < 64 and row < plan.rows
+    let r = t.expert * plan.rows + row
+    let c = column + t.me % 4 * 4
+    keep_turned(false, place_of(t.me, half), weights_q4_k(r, c), weights_q4_k(r + 1, c), weights_q4_k(r + 2, c), weights_q4_k(r + 3, c))
+
+compute fn tile_q4_k(index: int) of 256
+  let t = tile_at(index)
+  if t.count == 0
+    return
+  let s = TileSums()
+  fetch_q4_k(t, 0, 0)
+  fetch_words(t, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < plan.columns
+    column += 16
+    if column < plan.columns
+      fetch_q4_k(t, column, 1 - half)
+      fetch_words(t, column, 1 - half)
+    add_tile(s, t.me, t.count, half)
+    wait_for_group()
+    half = 1 - half
+  keep_tile(t, s)
+
+shader fn weights_q6_k(row: int, column: int) -> vec4
+  let block = (row * plan.columns + column) // 256
+  let b = column % 256 // 16
+  let i = column % 16 // 4
+  let p = shift_right(ints[block * 52 + b // 8 * 16 + b % 4 * 4 + i], b % 8 // 4 * 4)
+  let q = shift_right(ints[block * 52 + 32 + b // 8 * 8 + b % 2 * 4 + i], b % 8 // 2 * 2)
+  let size = number(shift_right(shift_left(ints[block * 52 + 48 + b // 4], 24 - b % 4 * 8), 24)) * half_size(block)
+  return (four_low(p) + four_high(q) - vec4(32.0)) * size
+
+shader fn fetch_q6_k(t: Tile, column: int, half: int)
+  let row = t.first_row + t.me // 4 * 4
+  if t.me < 64 and row < plan.rows
+    let r = t.expert * plan.rows + row
+    let c = column + t.me % 4 * 4
+    keep_turned(false, place_of(t.me, half), weights_q6_k(r, c), weights_q6_k(r + 1, c), weights_q6_k(r + 2, c), weights_q6_k(r + 3, c))
+
+compute fn tile_q6_k(index: int) of 256
+  let t = tile_at(index)
+  if t.count == 0
+    return
+  let s = TileSums()
+  fetch_q6_k(t, 0, 0)
+  fetch_words(t, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < plan.columns
+    column += 16
+    if column < plan.columns
+      fetch_q6_k(t, column, 1 - half)
+      fetch_words(t, column, 1 - half)
+    add_tile(s, t.me, t.count, half)
+    wait_for_group()
+    half = 1 - half
+  keep_tile(t, s)
+
+shader fn weights_mxfp4(row: int, column: int) -> vec4
+  let block = (row * plan.columns + column) // 32
+  let power = bit_and(shift_right(sizes[block // 4], block % 4 * 8), 255)
+  # Those below are too small for the card.
+  let size = pick(power > 1, as_number(shift_left(power - 1, 23)), 0.0)
+  return four_mxfp4(shift_right(pick_one(table[block], column % 16 // 4), column % 32 // 16 * 4)) * size
+
+shader fn fetch_mxfp4(t: Tile, column: int, half: int)
+  let row = t.first_row + t.me // 4 * 4
+  if t.me < 64 and row < plan.rows
+    let r = t.expert * plan.rows + row
+    let c = column + t.me % 4 * 4
+    keep_turned(false, place_of(t.me, half), weights_mxfp4(r, c), weights_mxfp4(r + 1, c), weights_mxfp4(r + 2, c), weights_mxfp4(r + 3, c))
+
+compute fn tile_mxfp4(index: int) of 256
+  let t = tile_at(index)
+  if t.count == 0
+    return
+  let s = TileSums()
+  fetch_mxfp4(t, 0, 0)
+  fetch_words(t, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < plan.columns
+    column += 16
+    if column < plan.columns
+      fetch_mxfp4(t, column, 1 - half)
+      fetch_words(t, column, 1 - half)
+    add_tile(s, t.me, t.count, half)
+    wait_for_group()
+    half = 1 - half
+  keep_tile(t, s)
+
+shader fn weights_q8_0(row: int, column: int) -> vec4
+  let block = (row * plan.columns + column) // 32
+  return four_signed(pick_one(table[block * 2 + column % 32 // 16], column % 16 // 4)) * half_size(block)
+
+shader fn fetch_q8_0(t: Tile, column: int, half: int)
+  let row = t.first_row + t.me // 4 * 4
+  if t.me < 64 and row < plan.rows
+    let r = t.expert * plan.rows + row
+    let c = column + t.me % 4 * 4
+    keep_turned(false, place_of(t.me, half), weights_q8_0(r, c), weights_q8_0(r + 1, c), weights_q8_0(r + 2, c), weights_q8_0(r + 3, c))
+
+compute fn tile_q8_0(index: int) of 256
+  let t = tile_at(index)
+  if t.count == 0
+    return
+  let s = TileSums()
+  fetch_q8_0(t, 0, 0)
+  fetch_words(t, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < plan.columns
+    column += 16
+    if column < plan.columns
+      fetch_q8_0(t, column, 1 - half)
+      fetch_words(t, column, 1 - half)
+    add_tile(s, t.me, t.count, half)
+    wait_for_group()
+    half = 1 - half
+  keep_tile(t, s)
+
+shader fn weights_plain(row: int, column: int) -> vec4
+  return weights_in[(row * plan.columns + column) // 4]
+
+shader fn fetch_plain(t: Tile, column: int, half: int)
+  let row = t.first_row + t.me // 4 * 4
+  if t.me < 64 and row < plan.rows
+    let r = t.expert * plan.rows + row
+    let c = column + t.me % 4 * 4
+    keep_turned(false, place_of(t.me, half), weights_plain(r, c), weights_plain(r + 1, c), weights_plain(r + 2, c), weights_plain(r + 3, c))
+
+compute fn tile_plain(index: int) of 256
+  let t = tile_at(index)
+  if t.count == 0
+    return
+  let s = TileSums()
+  fetch_plain(t, 0, 0)
+  fetch_words(t, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < plan.columns
+    column += 16
+    if column < plan.columns
+      fetch_plain(t, column, 1 - half)
+      fetch_words(t, column, 1 - half)
+    add_tile(s, t.me, t.count, half)
+    wait_for_group()
+    half = 1 - half
+  keep_tile(t, s)
+
+bind experts_asked: [int] at 2
+bind counts: [ivec2] at 3
+bind line_out: [int] at 4
+bind tiles_out: [ivec4] at 4
+
+# How many ask each expert, and how many ask one before it.
+compute fn count_asks(index: int)
+  if index >= plan.experts
+    return
+  let here = 0
+  let before = 0
+  for i in 0..now.words * plan.asked
+    let e = experts_asked[i]
+    here += pick(e == index, 1, 0)
+    before += pick(e < index, 1, 0)
+  counts[index] = ivec2(here, before)
+
+# Puts all that ask the same expert behind each other.
+compute fn line_up(index: int)
+  if index >= now.words * plan.asked
+    return
+  let e = experts_asked[index]
+  let place = counts[e].y
+  for i in 0..index
+    place += pick(experts_asked[i] == e, 1, 0)
+  line_out[place] = index
+
+# Which expert a tile is for, and which part of the line.
+compute fn share_out(index: int)
+  if index >= tiles_now()
+    return
+  let left = index
+  let out = ivec4(0)
+  for e in 0..plan.experts
+    let here = counts[e]
+    let has = (here.x + 63) // 64
+    if left >= 0 and left < has
+      out = ivec4(e, here.y + left * 64, min(64, here.x - left * 64), 0)
+    left -= has
+  tiles_out[index] = out
 
 bind trust: [number] at 2
 bind best_out: [int] at 3
@@ -316,57 +579,35 @@ compute fn blend(index: int)
     sum += answers[(first + k) * wide + index % wide] * shares_in[first + k]
   blended[index] = blended[index] + sum * plan.scale
 
-
-# Weights that were unpacked to 32 bits.
-compute fn times_plain(index: int)
-  if index >= plan.rows * now.words
-    return
-  let row = index % plan.rows
-  let word = index // plan.rows
-  let wide = plan.columns // 4
-  let total = bias[row]
-  for i in 0..wide
-    total += dot(weights_in[row * wide + i], from[word * wide + i])
-  to[index] = total
-
-bind in32: [vec4] at 2
-bind sums_out: [number] at 3
-
-# The sum of each 32 numbers, which the 4-bit tables need.
-compute fn sum_up(index: int)
-  if index >= plan.columns // 32 * now.words
-    return
-  let sum = vec4(0.0)
-  for i in 0..8
-    sum += in32[index * 8 + i]
-  sums_out[index] = dot(sum, vec4(1.0))
-
 bind word_in: [vec4] at 2
 bind weights: [vec4] at 3
 bind word_out: [vec4] at 4
-bind lengths: [number] at 5
 
-# 16 numbers for each word, so that one word keeps more of the card busy. `normal` adds them up.
-compute fn measure(index: int)
-  if index >= now.words * plan.several * 16
-    return
-  let wide = plan.columns // 4
-  let size = (wide + 15) // 16
-  let first = index // 16 * wide
-  let sum = 0.0
-  for i in index % 16 * size..min(wide, index % 16 * size + size)
-    let x = word_in[first + i]
-    sum += dot(x, x)
-  lengths[index] = sum
+shared lengths: [number] of 128
 
-compute fn normal(index: int)
+# Evens the numbers of a row out. A group takes one row, adds the squares up, and then each part of it changes the numbers that it read.
+compute fn normal(index: int) of 128
   let wide = plan.columns // 4
-  if index >= wide * now.words * plan.several
+  let row = index // 128
+  if row < now.words * plan.several
+    let sum = 0.0
+    for i in 0..(wide + 127) // 128
+      let at = index % 128 + i * 128
+      if at < wide
+        let x = word_in[row * wide + at]
+        sum += dot(x, x)
+    lengths[index % 128] = sum
+  wait_for_group()
+  if row >= now.words * plan.several
     return
-  let sum = 0.0
-  for i in 0..16
-    sum += lengths[index // wide * 16 + i]
-  word_out[index] = word_in[index] * weights[index % wide] / sqrt(sum / number(plan.columns) + plan.epsilon)
+  let all = 0.0
+  for i in 0..128
+    all += lengths[i]
+  let size = 1.0 / sqrt(all / number(plan.columns) + plan.epsilon)
+  for i in 0..(wide + 127) // 128
+    let at = index % 128 + i * 128
+    if at < wide
+      word_out[row * wide + at] = word_in[row * wide + at] * weights[at] * size
 
 bind added: [vec4] at 2
 bind words: [vec4] at 3
@@ -471,7 +712,7 @@ bind asked: [number] at 2
 bind asked_turned: [number] at 4
 bind query_turns: [vec2] at 3
 
-compute fn turn_query(index: int)
+compute fn turn_query(index: int) of 256
   let all = plan.each * plan.heads
   if index >= all * now.words
     return
@@ -508,56 +749,79 @@ shader fn four_fits(x: vec4, k: int, wide: int) -> vec4
 shader fn four_small_fits(x: vec4, k: int, wide: int) -> vec4
   return vec4(dot(x, four_halves(small_key[k])), dot(x, four_halves(small_key[k + wide])), dot(x, four_halves(small_key[k + wide * 2])), dot(x, four_halves(small_key[k + wide * 3])))
 
+shared fit_parts: [vec4] of 512
+
+record PartToFit asks=0 keys=0 wide=0 begin=0 end=0
+
 # How well each word before fits what a head asks for, for one part of them: 16 places at once, so that what the head asks for is only read once. All heads
-# come for one part, and then for the next one, because several heads share their keys.
-compute fn fit(index: int)
+# come for one part, and then for the next one, because several heads share their keys. A group has 32 of them, each in four pieces of the numbers.
+shader fn part_to_fit(index: int) -> PartToFit
   let heads_now = plan.heads * now.words
-  if index // heads_now >= parts_seen()
-    return
+  let which = index // 128 * 32 + index % 32
+  if which // heads_now >= parts_seen()
+    return PartToFit()
   let four = plan.each // 4
   let wide = plan.shared * four
+  let some = (four + 3) // 4
+  let begin = min(index % 128 // 32 * some, four)
+  let first_key = (first_part() + which // heads_now * 16) % plan.slots * wide + which % plan.heads * plan.shared // plan.heads * four
+  return PartToFit(asks=(now.first * plan.heads + which % heads_now) * four, keys=first_key, wide=wide, begin=begin, end=min(begin + some, four))
+
+shader fn fit_sum(at: int) -> vec4
+  return fit_parts[at] + fit_parts[at + 32] + fit_parts[at + 64] + fit_parts[at + 96]
+
+compute fn fit(index: int) of 128
+  let p = part_to_fit(index)
   let a = vec4(0.0)
   let b = vec4(0.0)
   let c = vec4(0.0)
   let d = vec4(0.0)
-  let asks = index % heads_now * four
-  let begins = (first_part() + index // heads_now * 16) % plan.slots * wide + index % plan.heads * plan.shared // plan.heads * four
-  for i in 0..four
-    let x = query[asks + i]
-    let k = begins + i
-    a += four_fits(x, k, wide)
-    b += four_fits(x, k + wide * 4, wide)
-    c += four_fits(x, k + wide * 8, wide)
-    d += four_fits(x, k + wide * 12, wide)
-  keep_fits(index, a, b, c, d)
+  for i in p.begin..p.end
+    let x = query[p.asks + i]
+    let k = p.keys + i
+    a += four_fits(x, k, p.wide)
+    b += four_fits(x, k + p.wide * 4, p.wide)
+    c += four_fits(x, k + p.wide * 8, p.wide)
+    d += four_fits(x, k + p.wide * 12, p.wide)
+  let me = index % 128
+  fit_parts[me] = a
+  fit_parts[me + 128] = b
+  fit_parts[me + 256] = c
+  fit_parts[me + 384] = d
+  wait_for_group()
+  if me < 32
+    keep_fits(index // 128 * 32 + me, fit_sum(me), fit_sum(me + 128), fit_sum(me + 256), fit_sum(me + 384))
 
 # The same for keys with 16 bits. A branch in the loop would slow both down.
-compute fn fit_small(index: int)
-  let heads_now = plan.heads * now.words
-  if index // heads_now >= parts_seen()
-    return
-  let four = plan.each // 4
-  let wide = plan.shared * four
+compute fn fit_small(index: int) of 128
+  let p = part_to_fit(index)
   let a = vec4(0.0)
   let b = vec4(0.0)
   let c = vec4(0.0)
   let d = vec4(0.0)
-  let asks = index % heads_now * four
-  let begins = (first_part() + index // heads_now * 16) % plan.slots * wide + index % plan.heads * plan.shared // plan.heads * four
-  for i in 0..four
-    let x = query[asks + i]
-    let k = begins + i
-    a += four_small_fits(x, k, wide)
-    b += four_small_fits(x, k + wide * 4, wide)
-    c += four_small_fits(x, k + wide * 8, wide)
-    d += four_small_fits(x, k + wide * 12, wide)
-  keep_fits(index, a, b, c, d)
+  for i in p.begin..p.end
+    let x = query[p.asks + i]
+    let k = p.keys + i
+    a += four_small_fits(x, k, p.wide)
+    b += four_small_fits(x, k + p.wide * 4, p.wide)
+    c += four_small_fits(x, k + p.wide * 8, p.wide)
+    d += four_small_fits(x, k + p.wide * 12, p.wide)
+  let me = index % 128
+  fit_parts[me] = a
+  fit_parts[me + 128] = b
+  fit_parts[me + 256] = c
+  fit_parts[me + 384] = d
+  wait_for_group()
+  if me < 32
+    keep_fits(index // 128 * 32 + me, fit_sum(me), fit_sum(me + 128), fit_sum(me + 256), fit_sum(me + 384))
 
 # Keeps the places that count, with the largest of them and the sum of all as shares of that one.
 shader fn keep_fits(index: int, a: vec4, b: vec4, c: vec4, d: vec4)
   let heads_now = plan.heads * now.words
   let who = index % heads_now
   let part = index // heads_now
+  if part >= parts_seen()
+    return
   let word = who // plan.heads
   let at = who * fits_of_head()
   let first = first_part() + part * 16
@@ -575,6 +839,105 @@ shader fn keep_fits(index: int, a: vec4, b: vec4, c: vec4, d: vec4)
     all += exp(fits[at + place] - top)
   fits[at + plan.room + part * 2] = top
   fits[at + plan.room + part * 2 + 1] = all
+
+record FitTile head=0 part=0 first=0 wide=0
+
+# The same for up to 64 words, in tiles of 64 places, as tables are multiplied. Here the places are the rows.
+shader fn fit_tile_at(index: int) -> FitTile
+  let group = index // 256
+  let part = group // plan.heads * 4
+  return FitTile(head=group % plan.heads, part=part, first=first_part() + part * 16, wide=plan.shared * (plan.each // 4))
+
+shader fn fetch_queries(f: FitTile, me: int, column: int, half: int)
+  let i = (me - 64) // 4 * 4
+  let c = column + me % 4
+  if me >= 64 and me < 128 and c < plan.each // 4 and i < now.words
+    keep_turned(true, place_of(me - 64, half), four_asked(f, i, c), four_asked(f, i + 1, c), four_asked(f, i + 2, c), four_asked(f, i + 3, c))
+
+shader fn four_asked(f: FitTile, word: int, c: int) -> vec4
+  if word >= now.words
+    return vec4(0.0)
+  return query[((now.first + word) * plan.heads + f.head) * (plan.each // 4) + c]
+
+shader fn fetch_keys(f: FitTile, me: int, column: int, half: int)
+  let c = column + me % 4
+  let first = f.first + me // 4 * 4
+  if me < 64 and c < plan.each // 4 and first < now.used + now.words
+    let at = first % plan.slots * f.wide + f.head * plan.shared // plan.heads * (plan.each // 4) + c
+    keep_turned(false, place_of(me, half), key[at], key[at + f.wide], key[at + f.wide * 2], key[at + f.wide * 3])
+
+compute fn fit_tile(index: int) of 256
+  let me = index % 256
+  let f = fit_tile_at(index)
+  let fours = plan.each // 4
+  let s = TileSums()
+  fetch_keys(f, me, 0, 0)
+  fetch_queries(f, me, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < fours
+    column += 4
+    if column < fours
+      fetch_keys(f, me, column, 1 - half)
+      fetch_queries(f, me, column, 1 - half)
+    add_columns(s, me, now.words, half, min(16, (fours - column + 4) * 4))
+    wait_for_group()
+    half = 1 - half
+  # The sums take the place of what was multiplied.
+  tile_rows[me] = s.first
+  tile_rows[me + 256] = s.second
+  tile_words[me] = s.third
+  tile_words[me + 256] = s.fourth
+  wait_for_group()
+  let word = me // 4
+  if word < now.words
+    let at = word // 4 * 16 + me % 4 * 4 + word % 2 * 256
+    let which = (f.part + me % 4) * plan.heads * now.words + word * plan.heads + f.head
+    if word % 4 < 2
+      keep_fits(which, tile_rows[at], tile_rows[at + 1], tile_rows[at + 2], tile_rows[at + 3])
+    else
+      keep_fits(which, tile_words[at], tile_words[at + 1], tile_words[at + 2], tile_words[at + 3])
+
+shader fn fetch_keys_small(f: FitTile, me: int, column: int, half: int)
+  let c = column + me % 4
+  let first = f.first + me // 4 * 4
+  if me < 64 and c < plan.each // 4 and first < now.used + now.words
+    let at = first % plan.slots * f.wide + f.head * plan.shared // plan.heads * (plan.each // 4) + c
+    keep_turned(false, place_of(me, half), four_halves(small_key[at]), four_halves(small_key[at + f.wide]), four_halves(small_key[at + f.wide * 2]), four_halves(small_key[at + f.wide * 3]))
+
+compute fn fit_tile_small(index: int) of 256
+  let me = index % 256
+  let f = fit_tile_at(index)
+  let fours = plan.each // 4
+  let s = TileSums()
+  fetch_keys_small(f, me, 0, 0)
+  fetch_queries(f, me, 0, 0)
+  wait_for_group()
+  let half = 0
+  let column = 0
+  while column < fours
+    column += 4
+    if column < fours
+      fetch_keys_small(f, me, column, 1 - half)
+      fetch_queries(f, me, column, 1 - half)
+    add_columns(s, me, now.words, half, min(16, (fours - column + 4) * 4))
+    wait_for_group()
+    half = 1 - half
+  # The sums take the place of what was multiplied.
+  tile_rows[me] = s.first
+  tile_rows[me + 256] = s.second
+  tile_words[me] = s.third
+  tile_words[me + 256] = s.fourth
+  wait_for_group()
+  let word = me // 4
+  if word < now.words
+    let at = word // 4 * 16 + me % 4 * 4 + word % 2 * 256
+    let which = (f.part + me % 4) * plan.heads * now.words + word * plan.heads + f.head
+    if word % 4 < 2
+      keep_fits(which, tile_rows[at], tile_rows[at + 1], tile_rows[at + 2], tile_rows[at + 3])
+    else
+      keep_fits(which, tile_words[at], tile_words[at + 1], tile_words[at + 2], tile_words[at + 3])
 
 bind fits_in: [number] at 2
 bind tops: [vec2] at 3
@@ -596,61 +959,109 @@ compute fn top_of(index: int)
 
 bind value: [vec4] at 4
 bind small_value: [ivec2] at 4
-bind learned: [vec4] at 5
+bind pieces: [vec4] at 5
 
-compute fn learn(index: int)
-  let four = plan.each // 4
-  let who = index // four
-  let word = who // plan.heads
-  if word >= now.words
-    return
-  let head = who % plan.heads
-  let top = tops[who]
-  let at = who * fits_of_head()
-  let v = head * plan.shared // plan.heads * four + index % four
-  let wide = plan.shared * four
-  let sum = vec4(0.0)
-  for i in window_start(word)..now.used + word + 1
-    sum += value[i * wide + v] * (exp(fits_in[at + i] - top.x) * top.y)
-  learned[index] = sum
+record LearnTile head=0 out=0 which=0 begin=0 end=0
 
-# The same for a layer that keeps fewer words than the conversation has. Their places go round once, so there are two loops, which is faster than asking
-# for each word. `learn` would take 5% longer for each token with the second loop.
-compute fn learn_round(index: int)
-  let four = plan.each // 4
-  let who = index // four
-  let word = who // plan.heads
-  if word >= now.words
-    return
-  let head = who % plan.heads
-  let top = tops[who]
-  let at = who * fits_of_head()
-  let v = head * plan.shared // plan.heads * four + index % four
-  let wide = plan.shared * four
-  let sum = vec4(0.0)
-  let end = now.used + word + 1
-  let back = window_start(word) // plan.slots * plan.slots
-  let round = min(end, back + plan.slots)
-  let at_first = v - back * wide
-  let at_second = v - round * wide
-  for i in window_start(word)..round
-    sum += value[i * wide + at_first] * (exp(fits_in[at + i] - top.x) * top.y)
-  for i in round..end
-    sum += value[i * wide + at_second] * (exp(fits_in[at + i] - top.x) * top.y)
-  learned[index] = sum
+# What a head takes from the words before, for up to 64 words, in tiles of 64 numbers. The places are the columns here, in up to 16 pieces, because one after
+# the other they would keep a single word waiting. `sum_pieces` adds up what the pieces gave.
+shader fn learn_tile_at(index: int) -> LearnTile
+  let group = index // 256
+  let outs = (plan.each // 4 + 15) // 16
+  let which = group // (plan.heads * outs)
+  let some = max((parts_seen() + 15) // 16, 16) * 16
+  let begin = first_part() + which * some
+  return LearnTile(head=group % plan.heads, out=group // plan.heads % outs * 16, which=which, begin=begin, end=min(begin + some, now.used + now.words))
 
-compute fn learn_small(index: int)
-  let four = plan.each // 4
-  let who = index // four
-  let word = who // plan.heads
-  if word >= now.words
-    return
-  let head = who % plan.heads
+shader fn weight_of(l: LearnTile, word: int, place: int) -> number
+  if word >= now.words or place >= l.end or place < window_start(word) or place > now.used + word
+    return 0.0
+  let who = word * plan.heads + l.head
   let top = tops[who]
-  let at = who * fits_of_head()
-  let v = head * plan.shared // plan.heads * four + index % four
-  let wide = plan.shared * four
+  return exp(fits_in[who * fits_of_head() + place] - top.x) * top.y
+
+shader fn keep_piece(l: LearnTile, word: int, c: int, sum: vec4)
+  if word < now.words and c < plan.each // 4
+    pieces[((l.which * now.words + word) * plan.heads + l.head) * (plan.each // 4) + c] = sum
+
+shader fn fetch_values(l: LearnTile, me: int, first: int, half: int)
+  let place = first + me // 16
+  let at = half * 256 + me
+  let c = l.out + me % 16
+  tile_rows[at] = vec4(0.0)
+  if place < l.end and c < plan.each // 4
+    tile_rows[at] = value[place % plan.slots * plan.shared * (plan.each // 4) + l.head * plan.shared // plan.heads * (plan.each // 4) + c]
+  let word = me % 16 * 4
+  tile_words[at] = vec4(weight_of(l, word, place), weight_of(l, word + 1, place), weight_of(l, word + 2, place), weight_of(l, word + 3, place))
+
+compute fn learn_tile(index: int) of 256
+  let me = index % 256
+  let l = learn_tile_at(index)
+  if l.out >= plan.each // 4
+    return
+  let s = TileSums()
+  let half = 0
+  let first = l.begin
+  if first < l.end
+    fetch_values(l, me, first, 0)
+  wait_for_group()
+  while first < l.end
+    first += 16
+    if first < l.end
+      fetch_values(l, me, first, 1 - half)
+    add_columns(s, me, now.words, half, 16)
+    wait_for_group()
+    half = 1 - half
+  let word = me // 16 * 4
+  let c = l.out + me % 16
+  keep_piece(l, word, c, s.first)
+  keep_piece(l, word + 1, c, s.second)
+  keep_piece(l, word + 2, c, s.third)
+  keep_piece(l, word + 3, c, s.fourth)
+
+shader fn fetch_values_small(l: LearnTile, me: int, first: int, half: int)
+  let place = first + me // 16
+  let at = half * 256 + me
+  let c = l.out + me % 16
+  tile_rows[at] = vec4(0.0)
+  if place < l.end and c < plan.each // 4
+    tile_rows[at] = four_halves(small_value[place % plan.slots * plan.shared * (plan.each // 4) + l.head * plan.shared // plan.heads * (plan.each // 4) + c])
+  let word = me % 16 * 4
+  tile_words[at] = vec4(weight_of(l, word, place), weight_of(l, word + 1, place), weight_of(l, word + 2, place), weight_of(l, word + 3, place))
+
+compute fn learn_tile_small(index: int) of 256
+  let me = index % 256
+  let l = learn_tile_at(index)
+  if l.out >= plan.each // 4
+    return
+  let s = TileSums()
+  let half = 0
+  let first = l.begin
+  if first < l.end
+    fetch_values_small(l, me, first, 0)
+  wait_for_group()
+  while first < l.end
+    first += 16
+    if first < l.end
+      fetch_values_small(l, me, first, 1 - half)
+    add_columns(s, me, now.words, half, 16)
+    wait_for_group()
+    half = 1 - half
+  let word = me // 16 * 4
+  let c = l.out + me % 16
+  keep_piece(l, word, c, s.first)
+  keep_piece(l, word + 1, c, s.second)
+  keep_piece(l, word + 2, c, s.third)
+  keep_piece(l, word + 3, c, s.fourth)
+
+bind pieces_in: [vec4] at 2
+bind sum_out: [vec4] at 3
+
+compute fn sum_pieces(index: int)
+  let all = plan.heads * (plan.each // 4) * now.words
+  if index >= all
+    return
   let sum = vec4(0.0)
-  for i in window_start(word)..now.used + word + 1
-    sum += four_halves(small_value[i * wide + v]) * (exp(fits_in[at + i] - top.x) * top.y)
-  learned[index] = sum
+  for i in 0..16
+    sum += pieces_in[i * all + index]
+  sum_out[now.first * plan.heads * (plan.each // 4) + index] = sum

@@ -19,8 +19,8 @@ library "msvcrt.dll"
 library "libc.so.6"
   fn c_time(out: int) -> int = "time"
 
-# What a request wants. `enough` below 0 leaves the choice to the library.
-record Ask turns:[neural.Turn] heat=1.0 enough=-1.0 effort="low" seed=0 most=1000000000 stream=false usage=false
+# What a request wants. `enough` below 0 leaves the choice to the library, and without a `form` the answer is free.
+record Ask turns:[neural.Turn] heat=1.0 enough=-1.0 effort="low" seed=0 most=1000000000 stream=false usage=false form:neural.Form
 
 # `ticket` and what follows are about the conversation that is being answered, and `ticket` 0 is none.
 record State name="" tickets=10 ticket=0 stream=false usage=false created=0 prompt=0 parts:[text]
@@ -137,6 +137,9 @@ fn start_job(server: infernoir.Server, state: State, m: neural.Model, talk: neur
     let size = 0
     for turn in ask.turns
       size += length(turn.what)
+    let form = ask.form
+    if form
+      size += length(form.schema)
     if size > talk.room * 16
       refuse(c, 400, f"the conversation has room for {talk.room} tokens, and this one is longer.", "context_length_exceeded")
       return
@@ -153,6 +156,7 @@ fn start_job(server: infernoir.Server, state: State, m: neural.Model, talk: neur
       talk.enough = 0.95
     talk.seed = ask.seed
     talk.most = ask.most
+    talk.form = take ask.form
     # Without one, `ask` in the library says this too. gpt-oss has a system text of its own.
     if not m.harmony and ask.turns[0].who != "system"
       insert(ask.turns, 0, neural.Turn(who="system", what="You are a helpful assistant."))
@@ -218,6 +222,10 @@ fn finish(c: infernoir.Client, state: State, talk: neural.Talk)
   # A token that waits didn't fit into the room any more.
   if talk.said >= talk.most or talk.waiting >= 0
     reason = "length"
+  let form = talk.form
+  # JSON can also be whole with the very last token.
+  if form and form.done
+    reason = "stop"
   let usage = f"{{\"prompt_tokens\":{state.prompt},\"completion_tokens\":{talk.said},\"total_tokens\":{state.prompt + talk.said}}}"
   if state.stream
     let tail = ""
@@ -368,6 +376,8 @@ fn read_ask(body: text) -> Ask or mistake
         fail "`reasoning_effort` has to be low, medium or high."
     else if name == "stream"
       ask.stream = try flag(j, at, name)
+    else if name == "response_format"
+      ask.form = try form_in(j, at)
     else if name == "stream_options" and kind == "object"
       let usage = member(j, at, "include_usage")
       if usage >= 0
@@ -397,12 +407,47 @@ fn asks_nothing(j: json.Json, at: int, name: text) -> bool
     return json.text_of(j, at) == "false"
   if name == "tool_choice" or name == "function_call"
     return json.text_of(j, at) == "none" or json.text_of(j, at) == "auto"
-  if name == "response_format"
-    return json.text_of(j, member(j, at, "type")) == "text"
   if name == "modalities"
     let all = json.all_in(j, at)
     return length(all) == 1 and json.text_of(j, all[0]) == "text"
   return false
+
+# The form of the answer, or none when it is free.
+fn form_in(j: json.Json, at: int) -> neural.Form? or mistake
+  let type = json.text_of(j, member(j, at, "type"))
+  for field in json.all_in(j, at)
+    if j.names[field] != "type" and (j.names[field] != "json_schema" or type != "json_schema")
+      fail f"`{j.names[field]}` in this `response_format` isn't supported."
+  if type == "text"
+    return none
+  if type == "json_object"
+    return try neural.json_form("json_object", "", "")
+  if type != "json_schema"
+    fail "`response_format` has to have the type text, json_object or json_schema."
+  let about = member(j, at, "json_schema")
+  for field in json.all_in(j, about)
+    if not contains(["name", "description", "strict", "schema"], j.names[field])
+      fail f"`{j.names[field]}` in `json_schema` isn't supported."
+  let name = json.text_of(j, member(j, about, "name"))
+  let fine = length(name) > 0 and length(name) <= 64
+  for i in 0..length(name)
+    let c = name[i]
+    fine = fine and (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 or c == 45)
+  if not fine
+    fail "`json_schema` needs a `name` of up to 64 letters from a to z, digits, `_` and `-`."
+  # The answer always fits the schema, so both values of `strict` are the same here.
+  let strict = member(j, about, "strict")
+  if strict >= 0
+    try flag(j, strict, "strict")
+  let description = member(j, about, "description")
+  if description >= 0 and json.json_kind(j, description) != "text"
+    fail "the `description` in `json_schema` has to be a text."
+  let schema = member(j, about, "schema")
+  if schema < 0
+    fail "`json_schema` needs a `schema`."
+  let out: [text] = []
+  try json.write_node(j, schema, 0, out, filled(length(j.kinds), false))
+  return try neural.json_form(name, json.text_of(j, description), join(out, ""))
 
 fn turn_of(j: json.Json, at: int) -> neural.Turn or mistake
   if json.json_kind(j, at) != "object"

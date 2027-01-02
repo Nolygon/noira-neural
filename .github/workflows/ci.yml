@@ -59,6 +59,7 @@ jobs:
           ../old.exe build compiler/first.na --out ../first.exe
           ../first.exe build compiler/main.na --out ../noira.exe
       - run: build/noira.exe test tests.na
+      - run: build/noira.exe test tests_form.na
       # The server has sockets for Windows and Linux only.
       - if: runner.os != 'macOS'
         run: build/noira.exe test tests_serve.na

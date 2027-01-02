@@ -1,0 +1,596 @@
+# Makes an answer JSON that fits a schema. The next token is only picked from those after which the answer is still the beginning of such JSON, so what
+# the model says can always be read once it is whole.
+#
+# A schema becomes rules, and a path says where in them the answer is: a spot for each object or list that is open, and the value that is being said at the
+# end. With `anyOf`, several paths can go on together until only one fits. All of it goes byte by byte, because a token can have several signs or a part of one.
+#
+# What is said is stricter than JSON, so that it can be read everywhere and a model can't go round in circles: the names of a schema come in its order, a
+# name of its own has no `\`, and there are limits on spaces, digits and depth. Nothing comes before the first bracket or after the last.
+use neural
+use tokens
+use pick
+use json
+
+const most_rules = 5000
+const most_fixed = 1000
+const most_levels = 20
+# How deep an answer can go where the schema allows anything.
+const most_open = 40
+const most_blanks = 32
+const most_digits = 20
+const most_paths = 64
+const most_items = 1000000000
+
+# The first rules stand for any value. Rule 0 is the choice between the others.
+const any_value = 0
+const any_rules = 6
+
+fn read_form(name: text, about: text, schema: text) -> Form or mistake
+  let source = schema
+  if source == ""
+    source = "{\"type\":\"object\"}"
+  let j = json.read_json(source) else problem
+    fail f"the schema is no JSON: {problem.message}"
+  let f = Form(name=name, about=about, schema=schema)
+  push(f.rules, Rule(want=Want.choice, inside=[1, 2, 3, 4, 5]))
+  push(f.rules, Rule(want=Want.text))
+  push(f.rules, Rule(want=Want.number))
+  push(f.rules, Rule(want=Want.words, words=["true", "false", "null"]))
+  push(f.rules, Rule(want=Want.object, others=any_value))
+  push(f.rules, Rule(want=Want.list, inside=[any_value], most=most_items))
+  f.top = try add_rule(f, j, 0, 1)
+  if f.rules[f.top].want != Want.object and f.rules[f.top].want != Want.list
+    fail "the schema has to have the type `object` or `array` at the top."
+  return f
+
+# Turns a schema into rules, and gives back the place of its own. What it can't keep to is a mistake, and never left out silently.
+fn add_rule(f: Form, j: json.Json, at: int, level: int) -> int or mistake
+  if level > most_levels
+    fail f"the schema is more than {most_levels} levels deep."
+  let kind = json.json_kind(j, at)
+  if kind == "bool" and json.text_of(j, at) == "true"
+    return any_value
+  if kind != "object"
+    fail "each schema inside of the schema has to be an object."
+  for field in json.all_in(j, at)
+    let name = j.names[field]
+    if not contains(["type", "properties", "required", "additionalProperties", "items", "enum", "const", "anyOf", "minItems", "maxItems", "title", "description", "default", "examples", "$schema", "$comment"], name)
+      fail f"`{name}` in a schema isn't supported yet."
+  let either = json.inside_of(j, at, "anyOf")
+  let words = json.inside_of(j, at, "enum")
+  let word = json.inside_of(j, at, "const")
+  if either >= 0
+    try stands_alone(j, at, "anyOf", ["anyOf"])
+    if json.json_kind(j, either) != "list" or length(json.all_in(j, either)) == 0
+      fail "`anyOf` in a schema has to be a list of schemas."
+    let inside: [int] = []
+    for one in json.all_in(j, either)
+      push(inside, try add_rule(f, j, one, level + 1))
+    return try keep_rule(f, Rule(want=Want.choice, inside=inside))
+  let types = try types_of(j, at)
+  if words >= 0
+    try stands_alone(j, at, "enum", ["enum", "type"])
+    if json.json_kind(j, words) != "list"
+      fail "`enum` in a schema has to be a list."
+    return try add_words(f, j, json.all_in(j, words), types)
+  if word >= 0
+    try stands_alone(j, at, "const", ["const", "type"])
+    return try add_words(f, j, [word], types)
+  let inside: [int] = []
+  for type in types
+    if type == "object"
+      push(inside, try add_object(f, j, at, level))
+    else if type == "array"
+      push(inside, try add_list(f, j, at, level))
+    else if type == "string"
+      push(inside, try keep_rule(f, Rule(want=Want.text)))
+    else if type == "number"
+      push(inside, try keep_rule(f, Rule(want=Want.number)))
+    else if type == "integer"
+      push(inside, try keep_rule(f, Rule(want=Want.whole)))
+    else if type == "boolean"
+      push(inside, try keep_rule(f, Rule(want=Want.words, words=["true", "false"])))
+    else
+      push(inside, try keep_rule(f, Rule(want=Want.words, words=["null"])))
+  if length(inside) == 1
+    return inside[0]
+  return try keep_rule(f, Rule(want=Want.choice, inside=inside))
+
+fn keep_rule(f: Form, take rule: Rule) -> int or mistake
+  if length(f.rules) >= most_rules
+    fail f"the schema has more than {most_rules} parts."
+  push(f.rules, rule)
+  return length(f.rules) - 1
+
+# Other limits next to `name` would have to count as well.
+fn stands_alone(j: json.Json, at: int, name: text, fine: [text]) or mistake
+  for field in json.all_in(j, at)
+    if not contains(fine, j.names[field]) and not contains(["title", "description", "default", "examples", "$schema", "$comment"], j.names[field])
+      fail f"`{j.names[field]}` next to `{name}` in a schema isn't supported yet."
+
+fn types_of(j: json.Json, at: int) -> [text] or mistake
+  let all = ["object", "array", "string", "number", "boolean", "null"]
+  let type = json.inside_of(j, at, "type")
+  if type < 0
+    return all
+  let named = [type]
+  if json.json_kind(j, type) == "list"
+    named = json.all_in(j, type)
+  let out: [text] = []
+  for one in named
+    let name = json.text_of(j, one)
+    if json.json_kind(j, one) != "text" or name != "integer" and not contains(all, name)
+      fail "`type` in a schema has to be object, array, string, number, integer, boolean, null or a list of those."
+    if not contains(out, name)
+      push(out, name)
+  if length(out) == 0
+    fail "`type` in a schema names no type."
+  return out
+
+# A rule for fixed values. Those that have another type don't count.
+fn add_words(f: Form, j: json.Json, values: [int], types: [text]) -> int or mistake
+  let words: [text] = []
+  for one in values
+    let kind = json.json_kind(j, one)
+    if kind == "object" or kind == "list"
+      fail "objects and lists in `enum` and `const` aren't supported yet."
+    let what = json.text_of(j, one)
+    let fine = contains(types, "null") and kind == "null" or contains(types, "boolean") and kind == "bool" or contains(types, "string") and kind == "text"
+    if kind == "number"
+      fine = contains(types, "number") or contains(types, "integer") and not contains(what, ".") and not contains(lower(what), "e")
+    if kind == "text"
+      what = json.json_quoted(what)
+    if fine and not contains(words, what)
+      push(words, what)
+  if length(words) == 0
+    fail "`enum` or `const` in a schema has no value of its type."
+  f.fixed += length(words)
+  if f.fixed > most_fixed
+    fail f"the schema has more than {most_fixed} fixed values."
+  return try keep_rule(f, Rule(want=Want.words, words=words))
+
+fn add_object(f: Form, j: json.Json, at: int, level: int) -> int or mistake
+  let rule = Rule(want=Want.object, others=any_value)
+  let others = json.inside_of(j, at, "additionalProperties")
+  if json.json_kind(j, others) == "bool" and json.text_of(j, others) == "false"
+    rule.others = -1
+  else if others >= 0
+    rule.others = try add_rule(f, j, others, level + 1)
+  let all = json.inside_of(j, at, "properties")
+  if all >= 0 and json.json_kind(j, all) != "object"
+    fail "`properties` in a schema has to be an object."
+  for one in json.all_in(j, all)
+    push(rule.names, json.json_quoted(j.names[one]))
+    push(rule.needed, false)
+    push(rule.inside, try add_rule(f, j, one, level + 1))
+  let needed = json.inside_of(j, at, "required")
+  if needed >= 0 and json.json_kind(j, needed) != "list"
+    fail "`required` in a schema has to be a list of names."
+  for one in json.all_in(j, needed)
+    if json.json_kind(j, one) != "text"
+      fail "`required` in a schema has to be a list of names."
+    let name = json.json_quoted(json.text_of(j, one))
+    let place = find(rule.names, name)
+    if place >= 0
+      rule.needed[place] = true
+    else if rule.others < 0
+      fail f"{name} is required in a schema, but not among its properties."
+    else
+      push(rule.names, name)
+      push(rule.needed, true)
+      push(rule.inside, rule.others)
+  return try keep_rule(f, rule)
+
+fn add_list(f: Form, j: json.Json, at: int, level: int) -> int or mistake
+  let rule = Rule(want=Want.list)
+  let items = json.inside_of(j, at, "items")
+  if items >= 0
+    push(rule.inside, try add_rule(f, j, items, level + 1))
+  else
+    push(rule.inside, any_value)
+  rule.least = try count_in(j, at, "minItems", 0)
+  rule.most = try count_in(j, at, "maxItems", most_items)
+  if rule.least > rule.most
+    fail "`minItems` in a schema is more than `maxItems`."
+  return try keep_rule(f, rule)
+
+fn count_in(j: json.Json, at: int, name: text, otherwise: int) -> int or mistake
+  let field = json.inside_of(j, at, name)
+  if field < 0
+    return otherwise
+  let n = int(json.text_of(j, field)) else -1
+  if json.json_kind(j, field) != "number" or n < 0 or n > most_items
+    fail f"`{name}` in a schema has to be a whole number from 0 to {most_items}."
+  return n
+
+# What the model gets to read about the form.
+fn words_for(m: Model, f: Form) -> text
+  # Shown a schema that allows anything, gpt-oss answers with that schema.
+  if f.schema == ""
+    return "Answer only with one JSON object."
+  if not m.harmony
+    return f"Answer only with JSON that fits this schema:\n{f.schema}"
+  let out = f"# Response Formats\n\n## {f.name}\n\n"
+  if f.about != ""
+    out += "// " + join(lines(f.about), "\n// ") + "\n"
+  return out + f.schema
+
+# Gets ready for a new answer.
+fn start_form(f: Form)
+  f.paths = [Path(spots=[Spot(rule=f.top)])]
+  f.done = false
+  f.next = []
+
+# The next token, or -1 when the model has none that fits.
+#
+# gpt-oss thinks freely first. Any sign ends that, and then the signs for its answer follow, because it could also stop there or ask for a tool.
+fn pick_in_form(m: Model, t: Talk, f: Form) -> int
+  if length(f.next) > 0
+    return remove(f.next, 0)
+  if t.part == Part.other
+    let token = pick(t)
+    if m.kinds[token] != 3 and m.kinds[token] != 4
+      return token
+    f.next = [token_named(m, m.turn_start)]
+    push_all(f.next, encode(m, "assistant"))
+    push(f.next, token_named(m, "<|channel|>"))
+    push_all(f.next, encode(m, "final"))
+    push(f.next, token_named(m, m.turn_middle))
+    return token_named(m, m.turn_end)
+  if t.part == Part.name
+    f.next = encode(m, "analysis")
+    let last = encode(m, "final")
+    if t.scores[last[0]] > t.scores[f.next[0]]
+      f.next = last
+    push(f.next, token_named(m, m.turn_middle))
+    return remove(f.next, 0)
+  let token = pick_fitting(m, t, f)
+  if token >= 0
+    f.paths = paths_after(f, decode(m, token))
+    f.done = length(f.paths[0].spots) == 0
+  return token
+
+fn pick_fitting(m: Model, t: Talk, f: Form) -> int
+  let scores = t.scores
+  let best = highest(scores)
+  let right = fits_form(m, f, best)
+  if t.heat <= 0.0 and right
+    return best
+  # The first byte already rules out most tokens.
+  if length(m.firsts) != length(scores)
+    m.firsts = first_bytes(m, length(scores))
+  let firsts = m.firsts
+  let fine = filled(257, false)
+  for b in 0..256
+    fine[b] = length(paths_after(f, from_bytes([b]))) > 0
+  if not right
+    best = -1
+    for i in 0..length(scores)
+      if (best < 0 or scores[i] > scores[best]) and fine[firsts[i]] and fits_form(m, f, i)
+        best = i
+  if t.heat <= 0.0 or best < 0
+    return best
+  # Those further down have less than a 100,000th of the best one's share.
+  let least = scores[best] - 12.0 * t.heat
+  let few = clamp(t.few, 1, length(scores))
+  let top: [Choice] = []
+  for i in 0..length(scores)
+    if scores[i] < least or not fine[firsts[i]] or length(top) == few and scores[i] <= top[few - 1].score
+      continue
+    if fits_form(m, f, i)
+      put_in(top, few, scores[i], i)
+  return choose_by_share(t, top)
+
+# The first byte of each token, and 256 for signs and what has no text.
+fn first_bytes(m: Model, count: int) -> [int]
+  let out = filled(count, 256)
+  for i in 0..min(count, length(m.names))
+    if m.kinds[i] == 3 or m.kinds[i] == 4 or m.names[i] == ""
+      continue
+    out[i] = decode(m, i)[0]
+  return out
+
+fn fits_form(m: Model, f: Form, token: int) -> bool
+  if token >= length(m.names) or m.kinds[token] == 3 or m.kinds[token] == 4 or m.names[token] == ""
+    return false
+  return length(paths_after(f, decode(m, token))) > 0
+
+# Where the answer is after some more bytes, which is nowhere when they don't fit.
+fn paths_after(f: Form, what: text) -> [Path]
+  let paths = copy(f.paths)
+  for i in 0..length(what)
+    let next: [Path] = []
+    for take p in paths
+      walk(f, p, slice(what, i, i + 1), next)
+    paths = next
+    if length(paths) == 0
+      return paths
+  return paths
+
+# Another way to get to the same place doesn't count. Each path can get to an end, so leaving some out never leaves the answer without one.
+fn keep_path(out: [Path], take p: Path)
+  if length(out) >= most_paths
+    return
+  for other in out
+    if other == p
+      return
+  push(out, p)
+
+# Goes on by one byte, and adds where that leads to `out`.
+fn walk(f: Form, take p: Path, letter: text, out: [Path])
+  let byte = letter[0]
+  while length(p.spots) > 0
+    let s = p.spots[length(p.spots) - 1]
+    let r = f.rules[s.rule]
+    if r.want == Want.choice
+      for one in r.inside
+        let other = copy(p)
+        pop(other.spots)
+        push(other.spots, Spot(rule=one))
+        walk(f, other, letter, out)
+      return
+    if r.want == Want.text
+      s.step = text_step(s.step, byte)
+      if s.step == bad_text
+        return
+      if s.step == text_end
+        pop(p.spots)
+      keep_path(out, p)
+      return
+    if r.want == Want.words
+      let more = s.so_far + letter
+      for word in r.words
+        if starts_with(word, more)
+          s.so_far = more
+          keep_path(out, p)
+          return
+      if not contains(r.words, s.so_far)
+        return
+    else if r.want == Want.number or r.want == Want.whole
+      let step = number_step(s.step, s.count, byte, r.want == Want.whole)
+      if step != 0
+        if step != s.step
+          s.count = 0
+        s.step = step
+        s.count += 1
+        keep_path(out, p)
+        return
+      if s.step != 2 and s.step != 3 and s.step != 5 and s.step != 8
+        return
+    else
+      # Only the value of a name or a list goes on with the same byte.
+      let value = -1
+      if r.want == Want.object
+        value = object_step(r, s, byte, letter)
+      else
+        value = list_step(r, s, byte)
+      if value == no_way or value == any_value and length(p.spots) >= most_open and (byte == 91 or byte == 123)
+        return
+      if value == closes
+        pop(p.spots)
+      if value < 0
+        keep_path(out, p)
+        return
+      push(p.spots, Spot(rule=value))
+      continue
+    # The number or word was whole before, and the byte belongs to what is around it.
+    pop(p.spots)
+
+# What a byte does to an object or list: it goes on, closes it, doesn't fit, or begins a value with the rule that is given back instead.
+const goes_on = -1
+const closes = -2
+const no_way = -3
+
+# Steps: 0 before the bracket, 1 behind it, 2 in a name, 3 before the colon, 4 before the value, 5 behind it, 6 behind the comma. `count` names were said
+# or left out, and `part` has the step in a name that isn't in the schema, and then the rule of the value.
+fn object_step(r: Rule, s: Spot, byte: int, letter: text) -> int
+  if s.step == 0
+    if byte != 123
+      return no_way
+    s.step = 1
+    return goes_on
+  if s.step == 2
+    return name_step(r, s, letter)
+  if is_blank_byte(byte)
+    return blank_step(s, byte)
+  s.blanks = 0
+  s.breaks = 0
+  if s.step == 3
+    if byte != 58
+      return no_way
+    s.step = 4
+    return goes_on
+  if s.step == 4
+    s.step = 5
+    return s.part
+  if byte == 125 and s.step != 6 and next_needed(r, s) < 0
+    return closes
+  let more = s.count < length(r.names) or r.others >= 0
+  if byte == 44 and s.step == 5 and more
+    s.step = 6
+    return goes_on
+  if byte == 34 and s.step != 5 and more
+    s.step = 2
+    s.so_far = "\""
+    s.part = 0
+    if r.others >= 0 and next_needed(r, s) < 0
+      s.part = 1
+    return goes_on
+  return no_way
+
+# The next name that has to come, or -1.
+fn next_needed(r: Rule, s: Spot) -> int
+  for i in s.count..length(r.names)
+    if r.needed[i]
+      return i
+  return -1
+
+fn name_step(r: Rule, s: Spot, letter: text) -> int
+  let name = s.so_far + letter
+  let last = next_needed(r, s)
+  if last < 0
+    last = length(r.names) - 1
+  let known = false
+  for i in s.count..last + 1
+    if r.names[i] == name
+      s.count = i + 1
+      s.step = 3
+      s.part = r.inside[i]
+      s.so_far = ""
+      return goes_on
+    known = known or starts_with(r.names[i], name)
+  if s.part != bad_text
+    s.part = text_step(s.part, letter[0])
+    if s.part == 2
+      # With an escape, the same name could look different.
+      s.part = bad_text
+    if s.part == text_end
+      # Each name only comes once.
+      if contains(r.names, name) or contains(s.said, name)
+        return no_way
+      push(s.said, name)
+      s.step = 3
+      s.part = r.others
+      s.so_far = ""
+      return goes_on
+  if not known and s.part == bad_text
+    return no_way
+  s.so_far = name
+  return goes_on
+
+# Steps: 0 before the bracket, 1 behind it, 2 behind a value, 3 behind the comma.
+fn list_step(r: Rule, s: Spot, byte: int) -> int
+  if s.step == 0
+    if byte != 91
+      return no_way
+    s.step = 1
+    return goes_on
+  if is_blank_byte(byte)
+    return blank_step(s, byte)
+  s.blanks = 0
+  s.breaks = 0
+  if byte == 93 and s.step != 3 and s.count >= r.least
+    return closes
+  if s.step == 2
+    if byte != 44 or s.count >= r.most
+      return no_way
+    s.step = 3
+    return goes_on
+  if s.count >= r.most
+    return no_way
+  s.step = 2
+  s.count += 1
+  return r.inside[0]
+
+fn is_blank_byte(byte: int) -> bool
+  return byte == 32 or byte == 9 or byte == 10 or byte == 13
+
+fn blank_step(s: Spot, byte: int) -> int
+  s.blanks += 1
+  if byte == 10
+    s.breaks += 1
+  if s.blanks > most_blanks or s.breaks > 1
+    return no_way
+  return goes_on
+
+const bad_text = 0
+const text_end = -1
+
+# Steps in a text: 0 before its first quote, where the same number behind it means that a byte didn't fit, 1 in it, and 2 behind a `\`. 3 to 6 are the
+# digits behind `\u`, and 7 the second one after a `d`. 8 to 13 are what has to follow the first half of a sign that takes two of those. From 14 on, the
+# rest of a sign in UTF-8 is missing.
+fn text_step(step: int, byte: int) -> int
+  let digit = -1
+  if byte >= 48 and byte <= 57
+    digit = byte - 48
+  else if byte >= 97 and byte <= 102
+    digit = byte - 87
+  else if byte >= 65 and byte <= 70
+    digit = byte - 55
+  if step == 0 and byte == 34
+    return 1
+  if step == 1
+    if byte == 34
+      return text_end
+    if byte == 92
+      return 2
+    if byte >= 32 and byte < 128
+      return 1
+    if byte >= 194 and byte < 224
+      return 14
+    if byte == 224
+      return 17
+    if byte == 237
+      return 18
+    if byte > 224 and byte < 240
+      return 15
+    if byte == 240
+      return 19
+    if byte == 244
+      return 20
+    if byte > 240 and byte < 244
+      return 16
+    return bad_text
+  if step == 2
+    if byte == 117
+      return 3
+    # " \ / b f n r t
+    if contains([34, 92, 47, 98, 102, 110, 114, 116], byte)
+      return 1
+    return bad_text
+  if step == 3 and digit == 13
+    return 7
+  if step >= 3 and step <= 5 and digit >= 0
+    return step + 1
+  if step == 6 and digit >= 0
+    return 1
+  if step == 7 and digit >= 0 and digit < 8
+    return 5
+  if step == 7 and digit >= 8 and digit < 12
+    return 8
+  if (step == 8 or step == 9) and digit >= 0
+    return step + 1
+  if step == 10 and byte == 92
+    return 11
+  if step == 11 and byte == 117
+    return 12
+  if step == 12 and digit == 13
+    return 13
+  if step == 13 and digit >= 12
+    return 5
+  if step == 14 and byte >= 128 and byte < 192
+    return 1
+  if (step == 15 or step == 16) and byte >= 128 and byte < 192
+    return step - 1
+  if step == 17 and byte >= 160 and byte < 192 or step == 18 and byte >= 128 and byte < 160
+    return 14
+  if step == 19 and byte >= 144 and byte < 192 or step == 20 and byte >= 128 and byte < 144
+    return 15
+  return bad_text
+
+# Steps in a number: 1 behind its `-`, 2 behind a 0 at the beginning, 3 in the digits before the point, 4 behind the point, 5 in the digits after it, 6
+# behind the `e`, 7 behind the sign of the power and 8 in its digits. 0 means that the byte isn't part of it. `count` bytes of this step were there.
+fn number_step(step: int, count: int, byte: int, whole: bool) -> int
+  if byte >= 48 and byte <= 57
+    if step < 2
+      if byte == 48
+        return 2
+      return 3
+    if step == 3 and count < most_digits
+      return 3
+    if step == 4 or step == 5 and count < most_digits
+      return 5
+    if step == 6 or step == 7 or step == 8 and count < 2
+      return 8
+    return 0
+  if step == 0 and byte == 45
+    return 1
+  if whole
+    return 0
+  if byte == 46 and (step == 2 or step == 3)
+    return 4
+  if (byte == 69 or byte == 101) and (step == 2 or step == 3 or step == 5)
+    return 6
+  if step == 6 and (byte == 43 or byte == 45)
+    return 7
+  return 0

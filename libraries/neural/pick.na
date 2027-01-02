@@ -5,12 +5,18 @@ use curves
 fn pick(t: Talk) -> int
   let scores = t.scores
   if t.heat <= 0.0
-    let best = 0
-    for i in 0..length(scores)
-      if scores[i] > scores[best]
-        best = i
-    return best
-  let top = best_of(scores, clamp(t.few, 1, length(scores)))
+    return highest(scores)
+  return choose_by_share(t, best_of(scores, clamp(t.few, 1, length(scores))))
+
+fn highest(scores: [number]) -> int
+  let best = 0
+  for i in 0..length(scores)
+    if scores[i] > scores[best]
+      best = i
+  return best
+
+# Chooses one of these, which have the best one first.
+fn choose_by_share(t: Talk, top: [Choice]) -> int
   let shares: [number] = []
   let all = 0.0
   for c in top
@@ -36,13 +42,16 @@ fn best_of(scores: [number], few: int) -> [Choice]
     let score = scores[i]
     if length(top) == few and score <= top[few - 1].score
       continue
-    if length(top) == few
-      pop(top)
-    let at = length(top)
-    while at > 0 and top[at - 1].score < score
-      at -= 1
-    insert(top, at, Choice(score=score, token=i))
+    put_in(top, few, score, i)
   return top
+
+fn put_in(top: [Choice], few: int, score: number, token: int)
+  if length(top) == few
+    pop(top)
+  let at = length(top)
+  while at > 0 and top[at - 1].score < score
+    at -= 1
+  insert(top, at, Choice(score=score, token=token))
 
 # A number from 0 up to 1, from the generator SplitMix64.
 fn chance(t: Talk) -> number

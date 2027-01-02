@@ -12,11 +12,12 @@ use tokens
 use states
 use layers
 use pick
+use form
 use curves
 use guess
 use card
 
-const version = "0.0.32"
+const version = "0.0.33"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 llama3 smollm gpt4o
@@ -36,6 +37,7 @@ record Expert gate=0 up=0 down=0 gate_bias:[number] up_bias:[number] down_bias:[
 #
 # `names` are the tokens as the file writes them, where every byte is a letter that can be seen. `signs` are these letters, and
 # `byte_of` turns their numbers back into bytes. `kinds` says what a token is: 3 and 4 are for signs such as the end of an answer.
+# `firsts` has the first byte of each token once `form.na` needed it.
 #
 # A turn in a chat is `turn_start`, who speaks, `turn_middle`, the text and `turn_end`. With `harmony`, the format of gpt-oss, a turn of the model also
 # names its channel: it thinks in one of them and answers in the one called `final`.
@@ -49,7 +51,7 @@ record Expert gate=0 up=0 down=0 gate_bias:[number] up_bias:[number] down_bias:[
 # `asked` of them.
 # `unpacks` makes a graphics card take 32 bits for each weight, which the tests need.
 record Model name="" chats=false harmony=false turn_start="" turn_middle="" turn_end="" file:bytes unpacks=false
-  names:[text] kinds:[int] ids:{text: int} ranks:{text: int} signs:[text] byte_of:{int: int} letters:[int] digits:[int] capitals:[int] smalls:[int] marks:[int] cut=Cut.qwen2 end=-1 first=-1
+  names:[text] kinds:[int] ids:{text: int} ranks:{text: int} signs:[text] byte_of:{int: int} firsts:[int] letters:[int] digits:[int] capitals:[int] smalls:[int] marks:[int] cut=Cut.qwen2 end=-1 first=-1
   kind="" words=0 width=0 heads=0 shared=0 each=0 inner=0 longest=0 epsilon=0.0 slowness:[number] halves=false packs=false parts=false mixes=false flows=false asked=0
   word_scale=1.0 add_scale=1.0 look_scale=1.0 score_scale=1.0 turn_scale=1.0
   tables:[Table] table=0 out=0 out_norm:[number] layers:[Layer]
@@ -73,7 +75,10 @@ record Model name="" chats=false harmony=false turn_start="" turn_middle="" turn
 # comes sooner then, and is the same. `guessed` are those of the last `guesses_made` that weren't needed yet, and `ahead` has the scores after
 # each. `way` is how they were found, and `ways` has how well each way did. `promises` are guesses whose tokens aren't all known yet, and
 # `kept_promises` the last ones that are.
-record Talk room=0 used=0 keys:[Kept] values:[Kept] memories:[Memory] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] promises:[Promise] kept_promises:[Promise] ahead:[number] helper:Helper on_card:CardTalk trouble=""
+#
+# With a `form` from `json_form`, the answer is JSON that fits it. Set it before the question, which also tells the model about it. `form.done` says whether the
+# JSON is whole: without room for more tokens, it ends in the middle. `t.form = none` lets the model answer freely again.
+record Talk form:Form room=0 used=0 keys:[Kept] values:[Kept] memories:[Memory] scores:[number] cpu:Cpu told:[int] guesses=true guessed:[int] guesses_made=0 way=0 ways:[Way] promises:[Promise] kept_promises:[Promise] ahead:[number] helper:Helper on_card:CardTalk trouble=""
   word:[number] normed:[number] seen:[number] query:[number] key:[number] value:[number] gated:[number] upped:[number] row:[number] entered:[number] flowed:[number] trust:[number] picked:[number] answered:[number] thought:[number] cos:[number] sin:[number]
   heat=0.0 few=40 enough=0.95 seed=1
   piece="" read=0 said=0 most=1000000000 waiting=-1 held="" effort="low" part=Part.all channel="" answer:[int] asked_at=0
@@ -92,6 +97,24 @@ record Promise level=0 guesses:[int] right=0
 
 # A smaller model that guesses for a larger one, and what it has seen so far.
 record Helper model:Model talk:Talk
+
+# What an answer has to look like, which `form.na` explains. `schema` is JSON Schema, and `about` says what the answer is for. `rules` come from the schema, `top` is
+# the one for the whole answer, and `fixed` counts its fixed values. `paths` are where the answer can be in the rules, `next` are tokens that have to come
+# first.
+record Form name="" about="" schema="" rules:[Rule] top=0 fixed=0 paths:[Path] done=false next:[int]
+
+enum Want object list text number whole words choice
+
+# What a value can be. An object has `names` with their quotes, of which some are `needed`, and `inside` has the rule for the value of each. Other names have
+# the rule `others`, or -1 when there are none. A list has from `least` to `most` of what is `inside`, `choice` is one of those `inside`, and `words` are
+# fixed values as JSON has them.
+record Rule want=Want.words inside:[int] names:[text] needed:[bool] others=-1 least=0 most=0 words:[text]
+
+# One way to read the answer so far: what is open, with the innermost at the end.
+record Path spots:[Spot]
+
+# How far the answer is in a rule. `said` are names that aren't in the schema, and `blanks` and `breaks` count the spaces and line ends in a row.
+record Spot rule=0 step=0 count=0 part=0 so_far="" said:[text] blanks=0 breaks=0
 
 # A token, and how well it fits.
 record Choice score=0.0 token=0
@@ -161,6 +184,11 @@ fn use_card(m: Model, t: Talk) -> text or mistake
   t.on_card = card
   return name
 
+# A form for `Talk.form`, from a JSON Schema whose top is an object or a list. `name` and `about` are for the model, and `about` can be empty. An empty
+# `schema` stands for any JSON object. One that can't be kept to exactly is a mistake.
+fn json_form(name: text, about: text, schema: text) -> Form or mistake
+  return try read_form(name, about, schema)
+
 # Hands over text as it is, for the model to go on with.
 fn tell(m: Model, t: Talk, what: text) or mistake
   let all = encode(m, what)
@@ -182,6 +210,9 @@ fn tell_tokens(m: Model, t: Talk, all: [int]) or mistake
   t.waiting = -1
   t.held = ""
   t.part = Part.all
+  let f = t.form
+  if f
+    start_form(f)
 
 # Asks a question the way that chat models expect it. The model says the answer through `next_piece`.
 fn ask(m: Model, t: Talk, question: text) or mistake
@@ -201,7 +232,7 @@ fn ask_as(m: Model, t: Talk, who: text, question: text) or mistake
     push_all(all, t.answer)
   # The answer before this one hasn't got its end yet.
   end_turn(m, all)
-  add_turn(m, all, "user", question)
+  add_turn(m, all, "user", question, "")
   try tell_again(m, t, all)
 
 # Starts an answer to a whole conversation, whose last turn is usually that of the user. What `t` had before is forgotten, but a beginning that is the
@@ -216,10 +247,19 @@ fn ask_turns(m: Model, t: Talk, turns: [Turn]) or mistake
     # shortcut: the template also names today's date, and Noira can't tell it yet. Add it when it can.
     add_speaker(m, all, "system", f"You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\n\nReasoning: {t.effort}\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.")
     push(all, token_named(m, m.turn_end))
+  let shape = ""
+  let f = t.form
+  if f
+    shape = words_for(m, f)
+  if shape != "" and turns[0].who != "system"
+    add_turn(m, all, "system", "", shape)
+    shape = ""
   for turn in turns
     if not contains(["system", "user", "assistant"], turn.who)
       fail f"`{turn.who}` can't speak in a conversation. `system`, `user` and `assistant` can."
-    add_turn(m, all, turn.who, turn.what)
+    # The first turn is the system's, if the shape is still there.
+    add_turn(m, all, turn.who, turn.what, shape)
+    shape = ""
   try tell_again(m, t, all)
 
 fn check_chat(m: Model, t: Talk) or mistake
@@ -248,18 +288,28 @@ fn tell_again(m: Model, t: Talk, all: [int]) or mistake
   t.answer = []
   if m.harmony
     t.part = Part.other
+    let f = t.form
+    if f
+      f.next = [token_named(m, "<|channel|>")]
 
-fn add_turn(m: Model, all: [int], who: text, what: text)
+# `shape` says what the answer has to look like, in a turn of the system.
+fn add_turn(m: Model, all: [int], who: text, what: text, shape: text)
   if m.harmony and who == "assistant"
     add_signs_of_answer(m, all)
     push_all(all, encode(m, what))
     end_turn(m, all)
     return
   if m.harmony and who == "system"
-    if what == ""
+    if what == "" and shape == ""
       return
     who = "developer"
-    what = f"# Instructions\n\n{what}\n\n"
+    if what != ""
+      what = f"# Instructions\n\n{what}\n\n"
+    what += shape
+  else if shape != ""
+    if what != ""
+      what += "\n\n"
+    what += shape
   push(all, token_named(m, m.turn_start))
   add_speaker(m, all, who, what)
   end_turn(m, all)
@@ -302,9 +352,19 @@ fn next_token(m: Model, t: Talk) -> bool
       return rest_of(t)
   if t.waiting >= 0 or t.said >= t.most or t.used == 0
     return rest_of(t)
-  let token = pick(t)
-  if is_end(m, token)
-    return rest_of(t)
+  let token = -1
+  let f = t.form
+  if f
+    if f.done
+      return rest_of(t)
+    token = pick_in_form(m, t, f)
+    if token < 0
+      t.trouble = "this model has no token that fits the form of the answer."
+      return rest_of(t)
+  else
+    token = pick(t)
+    if is_end(m, token)
+      return rest_of(t)
   t.waiting = token
   t.said += 1
   if not is_for_reader(m, t, token)

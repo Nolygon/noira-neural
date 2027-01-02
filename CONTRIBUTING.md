@@ -4,6 +4,7 @@
 noira test tests.na                       # whole models, against llama.cpp
 noira test tests_card.na                  # the graphics card, which needs Vulkan
 noira test tests_serve.na                 # the server
+noira test tests_form.na                  # answers that have to be JSON
 noira test libraries/neural/formats.na    # weights
 noira test libraries/neural/curves.na     # powers and logarithms
 noira build main.na --out build/noira-neural
@@ -17,6 +18,7 @@ noira build main.na --out build/noira-neural
 - `layers.na` is the model itself. It never asks for the format of weights.
 - `formats.na` has the formats of weights, and `cpu.na` all the math for the processor. `eights.na` has that for the formats in Q4_K_M files, `mx.na` for MXFP4, and `states.na` for layers that keep a state, as Mamba 2 does.
 - `card.na` runs all layers on a graphics card, with the math in `kernels.na`. It reaches the card through [LEM](https://github.com/Nolygon/LEM), and `libraries/lem` is a copy of its version 0.0.22.
+- `form.na` turns a JSON Schema into rules, and only lets tokens through that fit them. `libraries/json` reads the schema.
 - `pick.na` picks the next token, and `guess.na` guesses some that could follow, so that the layers can work on them together.
 
 **A new format** needs a name in `Format`, its sizes and `unpack` in `formats.na`, and a branch in `dot_rows` in `cpu.na`. On the graphics card, a format without a kernel of its own takes 32 bits for each weight.

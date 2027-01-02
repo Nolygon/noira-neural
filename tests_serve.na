@@ -17,7 +17,7 @@ fn test_request()
 fn test_refused()
   let hi = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
   expect(read("{" + hi + "}") == "ok")
-  for extra in ["\"n\":2", "\"tools\":[{}]", "\"response_format\":{\"type\":\"json_object\"}", "\"stop\":\"a\"", "\"top_k\":1", "\"temperature\":3", "\"max_tokens\":0", "\"max_tokens\":1.5", "\"presence_penalty\":1", "\"logprobs\":true"]
+  for extra in ["\"n\":2", "\"tools\":[{}]", "\"response_format\":{\"type\":\"xml\"}", "\"response_format\":{}", "\"response_format\":1", "\"response_format\":{\"type\":\"json_schema\"}", "\"response_format\":{\"type\":\"json_object\",\"schema\":{}}", "\"stop\":\"a\"", "\"top_k\":1", "\"temperature\":3", "\"max_tokens\":0", "\"max_tokens\":1.5", "\"presence_penalty\":1", "\"logprobs\":true"]
     expect(read("{" + hi + "," + extra + "}") != "ok")
   for body in ["", "{", "[]", "{}", "{\"messages\":[]}", "{\"messages\":[{\"role\":\"tool\",\"content\":\"a\"}]}", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}", "{\"messages\":[{\"role\":\"assistant\",\"content\":\"a\",\"tool_calls\":[{}]}]}"]
     expect(read(body) != "ok")
@@ -130,3 +130,39 @@ fn test_thinking()
     let body = body_of(server.clients[0])
     push(bodies, slice(body, find(body, "\"choices\""), length(body)))
   expect(contains(bodies[0], "\"choices\"") and bodies[0] == bodies[1])
+
+fn with_schema(name: text, schema: text) -> text
+  return "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":200,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"" + name + "\",\"strict\":true,\"schema\":" + schema + "}}}"
+
+fn test_json()
+  let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"enum\":[\"x y\",null]}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+  for name in ["q8_0", "experts-mxfp4"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    for turn in 0..5
+      let out = answered(with_schema("my-form_1", schema), model, 0)
+      expect(starts_with(out, "HTTP/1.1 200 OK"))
+      let j = try json.read_json(slice(out, find(out, "\r\n\r\n") + 4, length(out)))
+      let choice = json.all_in(j, json.inside_of(j, 0, "choices"))[0]
+      let content = json.text_of(j, json.inside_of(j, json.inside_of(j, choice, "message"), "content"))
+      # A model that thinks may not get to its answer.
+      if json.text_of(j, json.inside_of(j, choice, "finish_reason")) == "length"
+        expect(name != "q8_0" or length(content) > 20)
+        continue
+      let answer = try json.read_json(content)
+      expect(json.json_kind(answer, json.inside_of(answer, 0, "a")) == "number")
+      expect(contains(["x y", "null"], json.text_of(answer, json.inside_of(answer, 0, "b"))))
+  expect(read(with_schema("a b", schema)) != "ok")
+  expect(read(with_schema("", schema)) != "ok")
+  let said = read(with_schema("a", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"pattern\":\"x\"}}}"))
+  expect(contains(said, "`pattern`"))
+  expect(contains(read(with_schema("a", "{\"type\":\"string\"}")), "at the top"))
+
+# The JSON is whole with the last token that it may have.
+fn test_json_at_limit()
+  let model = try neural.open_model("tests/q8_0.gguf")
+  let body = replace(with_schema("a", "{\"type\":\"object\",\"additionalProperties\":false}"), "\"max_tokens\":200", "\"max_tokens\":2,\"temperature\":0")
+  let out = answered(body, model, 0)
+  if contains(out, "\"content\":\"{}\"")
+    expect(contains(out, "\"finish_reason\":\"stop\""))
+  else
+    expect(contains(out, "\"finish_reason\":\"length\""))

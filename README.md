@@ -33,15 +33,17 @@ Programs that speak OpenAI's API can then use `http://127.0.0.1:8080/v1`, on thi
 curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"What is the capital of France?"}]}'
 ```
 
-It has `GET /health`, `GET /v1/models` and `POST /v1/chat/completions` with `messages` (texts), `temperature`, `top_p`, `seed`, `max_tokens`, `max_completion_tokens`, `reasoning_effort` (low, medium or high, for gpt-oss), `stream` and `stream_options.include_usage`. Tools, images, `stop`, `response_format` other than text and the like get a 400 that says so. `--room` and `--card` work as above.
+It has `GET /health`, `GET /v1/models` and `POST /v1/chat/completions` with `messages` (texts), `temperature`, `top_p`, `seed`, `max_tokens`, `max_completion_tokens`, `reasoning_effort` (low, medium or high, for gpt-oss), `response_format`, `stream` and `stream_options.include_usage`. Tools, images, `stop` and the like get a 400 that says so. `--room` and `--card` work as above.
 
+- With `response_format` of the type `json_object` or `json_schema`, the answer is always JSON that can be read, and with a schema it fits that. Only when `finish_reason` is `length` did the answer run out of tokens, and then its JSON isn't whole. A model that thinks may not even have begun it.
+- A schema can use `type`, also a list of types, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum` and `const` without objects or lists in them, and `anyOf`. It has an object or a list at the top, up to 20 levels, 5,000 parts and 1,000 fixed values. Anything else that would change which answers are right, such as `$ref`, `pattern` or `minimum`, gets a 400. The properties come in the order of the schema, `strict` makes no difference, and `additionalProperties` is allowed unless the schema says `false`.
 - It answers one conversation at a time, and up to 16 more wait. While it reads a long conversation, nothing else is answered, not even `/health`.
 - Web pages can't use it, not even those from this computer: a request with an `http` or `https` origin, or with a `Host` other than `localhost`, `127.0.0.1` or `[::1]`, gets a 403. There is no key, so other programs and users of this computer can use it.
 - It works on Windows and Linux. The HTTP server in `libraries/infernoir` and the JSON reader in `libraries/json` are copies from Infernoir v0.0.15. The copy of the server was changed to listen on 127.0.0.1 only, and to know the name of status 403.
 
 ## Use it in a program
 
-Put `libraries/neural` and `libraries/lem` next to your program, in its folder `libraries`:
+Put `libraries/neural`, `libraries/lem` and `libraries/json` next to your program, in its folder `libraries`:
 
 ```
 use neural
@@ -59,6 +61,14 @@ fn main()
 `talk.heat = 0.7` makes answers differ, and `talk.seed` chooses which one you get. `neural.ask_turns` answers a whole conversation with its system text, questions and earlier answers.
 
 gpt-oss thinks before it answers. `next_piece` only gives the answer, so the first piece can take a while. `talk.effort` is "low", "medium" or "high", and `talk.most` also counts the thoughts.
+
+To get JSON, set a form before the question. An empty schema stands for any JSON object:
+
+```
+  talk.form = try neural.json_form("pets", "", "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}")
+```
+
+`talk.form.done` says whether the JSON is whole. Guesses and helpers work as before.
 
 The comments in [neural.na](libraries/neural/neural.na) describe every function.
 

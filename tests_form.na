@@ -1,0 +1,264 @@
+# Tests of forced JSON with tiny models. Their weights are random, so they write nonsense, and whatever they finish still has to fit.
+use neural
+use json
+
+const closed = "\"additionalProperties\":false"
+
+fn schemas() -> [text]
+  let out: [text] = []
+  push(out, "{\"type\":\"object\"}")
+  push(out, "{\"type\":\"array\",\"maxItems\":3,\"items\":{\"type\":\"integer\"}}")
+  push(out, "{\"type\":\"array\",\"minItems\":2,\"maxItems\":4,\"items\":{\"enum\":[\"a\",\"ab\",\"\\u1eb9\\\"\\n\",1,12,1.5,null,true]}}")
+  push(out, "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"why\":{\"type\":[\"string\",\"null\"]},\"n\":{\"type\":\"number\"}},\"required\":[\"why\",\"name\",\"n\"]," + closed + "}")
+  push(out, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"},\"ab\":{\"const\":\"x\"},\"abc\":{\"type\":\"null\"}},\"required\":[\"ab\"]," + closed + "}")
+  push(out, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"q\\\"\\\\\":{\"type\":\"boolean\"}},\"additionalProperties\":{\"type\":\"integer\"}}")
+  push(out, "{\"type\":\"object\",\"required\":[\"z\"],\"properties\":{\"b\":{}}}")
+  push(out, "{\"type\":\"object\",\"title\":\"t\",\"description\":\"d\",\"properties\":{\"list\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":3,\"items\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"one\"},\"v\":{\"type\":\"integer\"}},\"required\":[\"k\",\"v\"]," + closed + "},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"two\"},\"v\":{\"type\":\"string\"}},\"required\":[\"k\",\"v\"]," + closed + "},{\"type\":\"integer\"},{\"type\":\"number\"}]}}},\"required\":[\"list\"]," + closed + "}")
+  push(out, "{\"type\":\"array\",\"minItems\":1,\"maxItems\":2,\"items\":{\"type\":\"array\",\"maxItems\":0}}")
+  return out
+
+fn is_type(j: json.Json, at: int, type: text) -> bool
+  let kind = json.json_kind(j, at)
+  let what = json.text_of(j, at)
+  if type == "integer"
+    return kind == "number" and not contains(what, ".") and not contains(lower(what), "e")
+  return kind == get({"object": "object", "array": "list", "string": "text", "number": "number", "boolean": "bool", "null": "null"}, type, "")
+
+# Whether a value fits a schema, worked out in another way than the library does it.
+fn obeys(j: json.Json, at: int, s: json.Json, rule: int) -> bool
+  if json.json_kind(s, rule) == "bool"
+    return json.text_of(s, rule) == "true"
+  let type = json.inside_of(s, rule, "type")
+  if type >= 0
+    let fine = is_type(j, at, json.text_of(s, type))
+    for one in json.all_in(s, type)
+      fine = fine or is_type(j, at, json.text_of(s, one))
+    if not fine
+      return false
+  let either = json.inside_of(s, rule, "anyOf")
+  if either >= 0
+    let fine = false
+    for one in json.all_in(s, either)
+      fine = fine or obeys(j, at, s, one)
+    if not fine
+      return false
+  let values = json.all_in(s, json.inside_of(s, rule, "enum"))
+  if json.inside_of(s, rule, "const") >= 0
+    push(values, json.inside_of(s, rule, "const"))
+  if length(values) > 0
+    let fine = false
+    for one in values
+      fine = fine or json.json_kind(j, at) == json.json_kind(s, one) and json.text_of(j, at) == json.text_of(s, one)
+    if not fine
+      return false
+  if json.json_kind(j, at) == "object"
+    for one in json.all_in(s, json.inside_of(s, rule, "required"))
+      if json.inside_of(j, at, json.text_of(s, one)) < 0
+        return false
+    for field in json.all_in(j, at)
+      let known = json.inside_of(s, json.inside_of(s, rule, "properties"), j.names[field])
+      if known < 0
+        known = json.inside_of(s, rule, "additionalProperties")
+      if known >= 0 and not obeys(j, field, s, known)
+        return false
+  if json.json_kind(j, at) == "list"
+    let all = json.all_in(j, at)
+    let count = number(length(all))
+    if count < json.number_of(s, json.inside_of(s, rule, "minItems"), 0.0) or count > json.number_of(s, json.inside_of(s, rule, "maxItems"), 1000000.0)
+      return false
+    let items = json.inside_of(s, rule, "items")
+    for one in all
+      if items >= 0 and not obeys(j, one, s, items)
+        return false
+  return true
+
+fn test_nonsense()
+  for name in ["q8_0", "experts-mxfp4"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    let talk = neural.new_talk(model, 0)
+    for schema in schemas()
+      let s = try json.read_json(schema)
+      let whole = 0
+      for seed in 0..25
+        talk.form = try neural.json_form("answer", "", schema)
+        talk.heat = [0.0, 0.3, 1.0, 2.0, 5.0][seed % 5]
+        talk.enough = 1.0
+        talk.seed = seed
+        # The tiny models have little room, which the schema needs as well.
+        talk.most = 150
+        talk.used = 0
+        talk.told = []
+        if model.harmony
+          try neural.ask(model, talk, text(seed))
+          # What it thinks has no end of its own.
+          for i in 0..8
+            neural.next_token(model, talk)
+          talk.waiting = -1
+          talk.scores[model.end] = 1000000.0
+        else
+          try neural.tell(model, talk, f"{seed} the cat")
+        let all = ""
+        while neural.next_piece(model, talk)
+          all += talk.piece
+        expect(talk.trouble == "")
+        let form = talk.form
+        if form and form.done
+          whole += 1
+          let j = json.read_json(all) else problem
+            print(f"{name} {schema} {seed}: {problem.message} in {all}")
+            fail problem
+          if not obeys(j, 0, s, 0)
+            print(f"{name} {schema} {seed}: {all}")
+          expect(obeys(j, 0, s, 0))
+        else
+          expect(talk.said >= talk.most or talk.used == talk.room)
+      expect(whole > 0)
+      print(f"{name}: {whole} of 25 whole, {slice(schema, 0, min(60, length(schema)))}")
+
+# The text of a token.
+fn plain(m: neural.Model, token: int) -> text
+  let name = m.names[token]
+  if m.kinds[token] == 3
+    return name
+  let out: [int] = []
+  let at = 0
+  while at < length(name)
+    let code = name[at]
+    if code >= 192
+      at += 1
+      code = (code - 192) * 64 + name[at] - 128
+    at += 1
+    push(out, m.byte_of[code])
+  return from_bytes(out)
+
+# Which texts are the beginning of an answer: 2 is a whole one, 1 a beginning and 0 neither. The scores make the model say them.
+fn how_far(m: neural.Model, schema: text, what: text) -> int or mistake
+  let talk = neural.new_talk(m, 0)
+  talk.guesses = false
+  talk.form = try neural.json_form("a", "", schema)
+  try neural.tell(m, talk, "a")
+  let all = ""
+  for i in 0..length(what)
+    let token = -1
+    for name, id in m.ids
+      if length(name) < 3 and m.kinds[id] == 1 and plain(m, id) == slice(what, i, i + 1)
+        token = id
+    expect(token >= 0)
+    talk.waiting = -1
+    talk.scores[token] = 1000000.0
+    neural.next_token(m, talk)
+    talk.scores[token] = -1000000.0
+    all += talk.piece
+  all += talk.held
+  if all != what
+    print(f"{all} | {what}")
+    return 0
+  let form = talk.form
+  if form and form.done
+    return 2
+  return 1
+
+fn test_signs()
+  let model = try neural.open_model("tests/q8_0.gguf")
+  let any = ""
+  let list = "{\"type\":\"array\"}"
+  for whole in ["{}", "{\"a\": [1, -0.5e+3, true,null], \"b\":{\"a\":\"\\ud83d\\ude42\\n\"}}", "{\n  \"\": \"ệ🙂\"\n}"]
+    let far = try how_far(model, any, whole)
+    if far != 2
+      print(f"{far}: {whole}")
+    expect(far == 2)
+  for part in ["{", "{\"a\":1", "{\"a\":\"\\ud83d", "{ \"a\"\n:\n12"]
+    let far = try how_far(model, any, part)
+    if far != 1
+      print(f"{far}: {part}")
+    expect(far == 1)
+  for bad in ["`", " {", "{}\n", "{\n\n", "{,", "{\"a\":1,}", "{\"a\":01", "{\"a\":1.,", "{\"a\":-,", "{\"a\":1e,", "{\"a\":+", "{\"a\":tru,", "{\"a\":1,\"a\"", "{\"a\":\"\n", "{\"a\":\"\\x", "{\"a\":\"\\ud83dx", "{\"a\":\"\\ude42", "{\"a\\", "{\"a\" 1", "{a", "{\"a\":1]"]
+    let far = try how_far(model, any, bad)
+    if far != 0
+      print(f"{far}: {bad}")
+    expect(far == 0)
+  for bytes_of in [[192, 128], [224, 128], [237, 160], [255], [128], [244, 144], [226, 40]]
+    expect(try how_far(model, list, "[\"" + from_bytes(bytes_of)) == 0)
+  expect(try how_far(model, list, join(filled(40, "["), "")) == 1)
+  expect(try how_far(model, list, join(filled(41, "["), "")) == 0)
+  expect(try how_far(model, list, "[1,]") == 0 and try how_far(model, list, "[1, 2]") == 2 and try how_far(model, list, "{") == 0)
+
+fn refused(schema: text) -> text
+  neural.json_form("a", "", schema) else problem
+    return problem.message
+  return ""
+
+fn test_schemas()
+  for bad in ["1", "true", "[]", "{\"type\":\"string\"}", "{\"type\":[\"object\",\"null\"]}", "{}", "{\"type\":\"objct\"}", "{\"type\":[]}", "{\"type\":1}", "{\"type\":\"object\",\"properties\":[]}", "{\"type\":\"object\",\"required\":\"a\"}", "{\"type\":\"object\",\"required\":[1]}", "{\"type\":\"object\",\"required\":[\"a\"]," + closed + "}", "{\"type\":\"array\",\"minItems\":2,\"maxItems\":1}", "{\"type\":\"array\",\"minItems\":-1}", "{\"type\":\"array\",\"maxItems\":1.5}", "{\"type\":\"array\",\"items\":[{}]}", "{\"type\":\"array\",\"items\":false}"]
+    expect(refused(bad) != "")
+  for inside in ["{\"minLength\":1}", "{\"$ref\":\"#\"}", "{\"enum\":[]}", "{\"enum\":[{}]}", "{\"type\":\"string\",\"enum\":[1]}", "{\"anyOf\":[]}", "{\"anyOf\":[{}],\"type\":\"string\"}", "{\"enum\":[1],\"const\":1}", "{\"allOf\":[{}]}", "{\"type\":\"string\",\"format\":\"date\"}", "{\"minimum\":1}"]
+    expect(refused("{\"type\":\"array\",\"items\":" + inside + "}") != "")
+  let deep = "{}"
+  for i in 0..30
+    deep = "{\"type\":\"array\",\"items\":" + deep + "}"
+  expect(contains(refused(deep), "levels deep"))
+  expect(contains(refused("{\"type\":\"array\",\"items\":{\"enum\":[" + join(numbers_to(1001), ",") + "]}}"), "fixed values"))
+  let many: [text] = []
+  for i in 0..5001
+    push(many, f"\"{i}\":{{\"type\":\"string\"}}")
+  expect(contains(refused("{\"type\":\"object\",\"properties\":{" + join(many, ",") + "}}"), "more than 5000 parts"))
+
+fn numbers_to(count: int) -> [text]
+  let out: [text] = []
+  for i in 0..count
+    push(out, text(i))
+  return out
+
+# The model gets to read the schema, and guesses change nothing.
+fn test_told_and_guesses()
+  let schema = "{\"type\":\"array\",\"maxItems\":9,\"items\":{\"enum\":[\"the cat\",\"the dog\"]}}"
+  for name in ["q8_0", "experts"]
+    let model = try neural.open_model(f"tests/{name}.gguf")
+    for heat in [0.0, 1.0]
+      let answers: [text] = []
+      for guesses in [true, false]
+        let talk = neural.new_talk(model, 0)
+        talk.guesses = guesses
+        talk.heat = heat
+        talk.most = 90
+        talk.form = try neural.json_form("pets", "two\nlines", schema)
+        try neural.ask_as(model, talk, "be a cat", "the dog")
+        let told = ""
+        for token in talk.told
+          told += plain(model, token)
+        if model.harmony
+          expect(contains(told, "<|message|># Instructions\n\nbe a cat\n\n# Response Formats\n\n## pets\n\n// two\n// lines\n" + schema + "<|end|>"))
+        else
+          expect(contains(told, "be a cat\n\nAnswer only with JSON that fits this schema:\n" + schema + "<|im_end|>"))
+        let all = ""
+        while neural.next_piece(model, talk)
+          all += talk.piece
+        push(answers, all)
+      expect(answers[0] == answers[1])
+
+# Without a system text there is one for the schema alone.
+fn test_told_alone()
+  let model = try neural.open_model("tests/experts.gguf")
+  let talk = neural.new_talk(model, 0)
+  talk.form = try neural.json_form("any", "", "")
+  try neural.ask_turns(model, talk, [neural.Turn(who="user", what="hi")])
+  let told = ""
+  for token in talk.told
+    told += plain(model, token)
+  expect(contains(told, "<|start|>developer<|message|>Answer only with one JSON object.<|end|><|start|>user<|message|>hi<|end|>"))
+  # It thinks, can't stop there, and then has to answer.
+  neural.next_token(model, talk)
+  talk.waiting = -1
+  talk.scores[try one_token(model, "analysis")] = 1000000.0
+  while talk.part == neural.Part.name or talk.said < 20
+    neural.next_token(model, talk)
+  talk.waiting = -1
+  talk.scores[model.end] = 1000000.0
+  neural.next_token(model, talk)
+  while talk.part != neural.Part.answer
+    expect(neural.next_token(model, talk))
+  neural.next_token(model, talk)
+  expect(starts_with(talk.piece, "{"))
+
+fn one_token(m: neural.Model, what: text) -> int or mistake
+  return neural.tokens_of(m, what)[0]

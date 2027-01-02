@@ -1,0 +1,238 @@
+# Copied from Infernoir v0.0.15, libraries/infernoir/transport.na.
+# Nonblocking IPv4 TCP sockets on Windows and Linux.
+const socket_flags = 2048 + 524288 # SOCK_NONBLOCK | SOCK_CLOEXEC
+
+library "libc.so.6"
+  fn c_socket(family: int32, kind: int32, protocol: int32) -> int32 = "socket"
+  fn c_option(fd: int32, level: int32, name: int32, value: bytes, size: int32) -> int32 = "setsockopt"
+  fn c_bind(fd: int32, address: bytes, size: int32) -> int32 = "bind"
+  fn c_listen(fd: int32, backlog: int32) -> int32 = "listen"
+  fn c_accept(fd: int32, address: int, size: int, flags: int32) -> int32 = "accept4"
+  fn c_close(fd: int32) -> int32 = "close"
+  fn c_recv(fd: int32, out: bytes, count: int, flags: int32) -> int = "recv"
+  fn c_send(fd: int32, data: bytes, count: int, flags: int32) -> int = "send"
+  fn c_poll(fds: bytes, count: int, timeout: int32) -> int32 = "poll"
+  fn c_errno() -> int = "__errno_location"
+  fn c_copy(to: bytes, from: int, count: int) -> int = "memcpy"
+
+library "ws2_32.dll"
+  fn w_start(version: int32, info: bytes) -> int32 = "WSAStartup"
+  fn w_end() -> int32 = "WSACleanup"
+  fn w_socket(family: int32, kind: int32, protocol: int32) -> int = "socket"
+  fn w_option(fd: int, level: int32, name: int32, value: bytes, size: int32) -> int32 = "setsockopt"
+  fn w_bind(fd: int, address: bytes, size: int32) -> int32 = "bind"
+  fn w_listen(fd: int, backlog: int32) -> int32 = "listen"
+  fn w_accept(fd: int, address: int, size: int) -> int = "accept"
+  fn w_close(fd: int) -> int32 = "closesocket"
+  fn w_ioctl(fd: int, command: int32, value: bytes) -> int32 = "ioctlsocket"
+  fn w_recv(fd: int, out: bytes, count: int32, flags: int32) -> int32 = "recv"
+  fn w_send(fd: int, data: bytes, count: int32, flags: int32) -> int32 = "send"
+  fn w_poll(fds: bytes, count: int32, timeout: int32) -> int32 = "WSAPoll"
+  fn w_error() -> int32 = "WSAGetLastError"
+
+library "kernel32.dll"
+  fn w_handle_info(fd: int, mask: int32, flags: int32) -> bool = "SetHandleInformation"
+
+fn would_block() -> bool
+  if platform() == "windows"
+    return w_error() == 10035 # WSAEWOULDBLOCK
+  let where = c_errno()
+  let value = bytes(4)
+  c_copy(value, where, 4)
+  let code = get_int32(value, 0)
+  return code == 11 or code == 4 # EAGAIN or EINTR
+
+fn listen_port(port: int) -> int
+  if port < 0 or port > 65535
+    return -1
+  let address = bytes(16)
+  put_byte(address, 0, 2) # AF_INET.
+  put_byte(address, 2, port // 256)
+  put_byte(address, 3, port % 256)
+  # Changed here: 127.0.0.1 only, so that no other computer can reach the model.
+  put_byte(address, 4, 127)
+  put_byte(address, 7, 1)
+  let one = bytes(4)
+  put_int32(one, 0, 1)
+  if platform() == "windows"
+    if w_start(514, bytes(512)) != 0
+      return -1
+    let fd = w_socket(2, 1, 0)
+    if fd == -1
+      w_end()
+      return -1
+    # Clear HANDLE_FLAG_INHERIT, set FIONBIO and reserve the port with SO_EXCLUSIVEADDRUSE.
+    if not w_handle_info(fd, 1, 0) or w_ioctl(fd, -2147195266, one) != 0 or w_option(fd, 65535, -5, one, 4) != 0 or w_bind(fd, address, 16) != 0 or w_listen(fd, 128) != 0
+      close_client(fd)
+      return -1
+    return fd
+  if platform() != "linux"
+    return -1
+  let fd = c_socket(2, 1 + socket_flags, 0)
+  if fd < 0
+    return -1
+  # SO_REUSEADDR permits a restart while old connections are in TIME_WAIT.
+  if c_option(fd, 1, 2, one, 4) != 0 or c_bind(fd, address, 16) != 0 or c_listen(fd, 128) != 0
+    close_client(fd)
+    return -1
+  return fd
+
+fn accept_client(fd: int) -> int
+  if platform() != "windows"
+    return c_accept(fd, 0, 0, socket_flags)
+  let client = w_accept(fd, 0, 0)
+  if client == -1
+    return -1
+  # Windows accept inherits nonblocking mode. Keep Winsock alive until each socket closes.
+  if not w_handle_info(client, 1, 0) or w_start(514, bytes(512)) != 0
+    w_close(client)
+    return -1
+  return client
+
+# MSG_PEEK leaves any pipelined request for the HTTP parser.
+fn peer_left(fd: int) -> bool
+  let probe = bytes(1)
+  let count = 0
+  if platform() == "windows"
+    count = w_recv(fd, probe, 1, 2)
+  else
+    count = c_recv(fd, probe, 1, 2)
+  return count == 0 or count < 0 and not would_block()
+
+fn read_client(fd: int) -> text or mistake
+  let out = bytes(8192)
+  let count = 0
+  if platform() == "windows"
+    count = w_recv(fd, out, length(out), 0)
+  else
+    count = c_recv(fd, out, length(out), 0)
+  if count > 0
+    let received = filled(count, 0)
+    for i in 0..count
+      received[i] = get_byte(out, i)
+    return from_bytes(received)
+  if count < 0 and would_block()
+    return ""
+  fail "Socket closed or read failed"
+
+fn write_client(fd: int, data: text) -> int
+  let size = min(length(data), 65536)
+  let payload = bytes(size)
+  for i in 0..size
+    put_byte(payload, i, data[i])
+  let count = 0
+  if platform() == "windows"
+    count = w_send(fd, payload, size, 0)
+  else
+    count = c_send(fd, payload, size, 16384) # MSG_NOSIGNAL
+  if count < 0 and would_block()
+    return 0
+  return count
+
+fn close_client(fd: int)
+  if fd == -1
+    return
+  if platform() == "windows"
+    if w_close(fd) == 0
+      w_end()
+  else
+    c_close(fd)
+
+# True also reports a hangup or error so the caller can close the socket.
+fn wait_clients(fds: [int], writing: [bool], timeout: int) -> [bool]
+  let count = length(fds)
+  let ready = filled(count, false)
+  if count == 0
+    return ready
+  let windows = platform() == "windows"
+  let stride = 8
+  let event_offset = 4
+  if windows
+    stride = 16
+    event_offset = 8
+  let entries = bytes(count * stride)
+  for i, fd in fds
+    let start = i * stride
+    let event = start + event_offset
+    if windows
+      put_int32(entries, start, bit_and(fd, 4294967295))
+      put_int32(entries, start + 4, unsigned_shift_right(fd, 32))
+      if writing[i]
+        put_byte(entries, event, 16) # POLLWRNORM
+      else
+        put_byte(entries, event + 1, 1) # POLLRDNORM
+    else
+      put_int32(entries, start, fd)
+      if writing[i]
+        put_byte(entries, event, 4) # POLLOUT
+      else
+        put_byte(entries, event, 1) # POLLIN
+  let changed = 0
+  if platform() == "windows"
+    changed = w_poll(entries, count, timeout)
+  else
+    changed = c_poll(entries, count, timeout)
+  if changed > 0
+    for i in 0..count
+      let result = i * stride + event_offset + 2
+      ready[i] = get_byte(entries, result) != 0 or get_byte(entries, result + 1) != 0
+  return ready
+
+library "libc.so.6"
+  fn c_mask(how: int32, mask: bytes, old: int) -> int32 = "sigprocmask"
+  fn c_signal_fd(fd: int32, mask: bytes, flags: int32) -> int32 = "signalfd"
+
+# Consume SIGTERM through poll instead of calling Noira from a signal handler.
+fn termination_fd() -> int or mistake
+  if platform() == "linux"
+    let mask = bytes(128)
+    put_int32(mask, 0, 16384)
+    let fd = c_signal_fd(-1, mask, socket_flags)
+    if fd < 0 or c_mask(0, mask, 0) != 0
+      close_client(fd)
+      fail "could not monitor SIGTERM"
+    return fd
+  return -1
+
+library "libc.so.6"
+  fn c_connect(fd: int32, address: bytes, size: int32) -> int32 = "connect"
+
+library "ws2_32.dll"
+  fn w_connect(fd: int, address: bytes, size: int32) -> int32 = "connect"
+
+# Poll for writability before sending. A failed connection fails the first send.
+fn connect_local(port: int) -> int
+  if port < 1 or port > 65535
+    return -1
+  let address = bytes(16)
+  put_byte(address, 0, 2)
+  put_byte(address, 2, port // 256)
+  put_byte(address, 3, port % 256)
+  put_byte(address, 4, 127)
+  put_byte(address, 7, 1)
+  if platform() == "windows"
+    if w_start(514, bytes(512)) != 0
+      return -1
+    let fd = w_socket(2, 1, 0)
+    if fd == -1
+      w_end()
+      return -1
+    let one = bytes(4)
+    put_int32(one, 0, 1)
+    if w_handle_info(fd, 1, 0) and w_ioctl(fd, -2147195266, one) == 0
+      if w_connect(fd, address, 16) == 0 or would_block()
+        return fd
+    close_client(fd)
+    return -1
+  if platform() != "linux"
+    return -1
+  let fd = c_socket(2, 1 + socket_flags, 0)
+  if fd < 0 or c_connect(fd, address, 16) == 0
+    return fd
+  let where = c_errno()
+  let value = bytes(4)
+  c_copy(value, where, 4)
+  if get_int32(value, 0) == 115 # EINPROGRESS
+    return fd
+  close_client(fd)
+  return -1

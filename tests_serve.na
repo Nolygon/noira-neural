@@ -1,0 +1,132 @@
+# Tests of `serve.na`, with the tiny model `q8_0`. Its answers are nonsense, but they always are the same.
+use neural
+use infernoir
+use json
+use serve
+
+fn read(body: text) -> text
+  serve.read_ask(body) else problem
+    return problem.message
+  return "ok"
+
+fn test_request()
+  let ask = try serve.read_ask("{\"model\":\"x\",\"messages\":[{\"role\":\"developer\",\"content\":\"a\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"text\",\"text\":\"c\"}]}],\"temperature\":0,\"seed\":7,\"max_tokens\":9,\"max_completion_tokens\":5,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"n\":1,\"tools\":[],\"stop\":null,\"response_format\":{\"type\":\"text\"}}")
+  expect(ask.turns == [neural.Turn(who="system", what="a"), neural.Turn(who="user", what="b\nc")])
+  expect(ask.heat == 0.0 and ask.seed == 7 and ask.most == 5 and ask.stream and ask.usage)
+
+fn test_refused()
+  let hi = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+  expect(read("{" + hi + "}") == "ok")
+  for extra in ["\"n\":2", "\"tools\":[{}]", "\"response_format\":{\"type\":\"json_object\"}", "\"stop\":\"a\"", "\"top_k\":1", "\"temperature\":3", "\"max_tokens\":0", "\"max_tokens\":1.5", "\"presence_penalty\":1", "\"logprobs\":true"]
+    expect(read("{" + hi + "," + extra + "}") != "ok")
+  for body in ["", "{", "[]", "{}", "{\"messages\":[]}", "{\"messages\":[{\"role\":\"tool\",\"content\":\"a\"}]}", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}", "{\"messages\":[{\"role\":\"assistant\",\"content\":\"a\",\"tool_calls\":[{}]}]}"]
+    expect(read(body) != "ok")
+
+fn test_who_may_ask()
+  for host in ["localhost", "LocalHost:8080", "127.0.0.1", "127.0.0.1:1", "[::1]", "[::1]:8080"]
+    expect(serve.local_host(host))
+  for host in ["", "example.com", "localhost.example.com", "127.0.0.1.example.com:80", "localhost:80@example.com", "192.168.1.2", "[::1].example.com", "::1"]
+    expect(not serve.local_host(host))
+  expect(serve.web_origin("https://example.com") and serve.web_origin("http://localhost:3000") and serve.web_origin("null"))
+  expect(not serve.web_origin("") and not serve.web_origin("app://obsidian.md"))
+
+fn test_clean()
+  expect(serve.clean("Hà Nội") == "Hà Nội")
+  expect(serve.clean(from_bytes([97, 225, 187])) == "a" + from_bytes([239, 191, 189, 239, 191, 189]))
+
+# A request as it arrives from the network, without one.
+fn asking(route: int, body: text, host: text, origin: text) -> infernoir.Client
+  let head = f"POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length(body)}\r\n"
+  if origin != ""
+    head += f"Origin: {origin}\r\n"
+  let c = infernoir.Client(input=head + "\r\n" + body)
+  infernoir.dispatch(c)
+  c.route = route
+  return c
+
+fn body_of(c: infernoir.Client) -> text
+  return slice(c.output, find(c.output, "\r\n\r\n") + 4, length(c.output))
+
+# Runs the server's loop without the network until the answer is there, and gives back all that was written.
+fn answered(body: text, model: neural.Model, room: int) -> text
+  let server = infernoir.Server(clients=[asking(serve.chat_route, body, "localhost", "")])
+  let state = serve.State(name="tiny")
+  serve.answer_requests(server, state)
+  if serve.next_ticket(server) == 0
+    return server.clients[0].output
+  let talk = neural.new_talk(model, room)
+  serve.start_job(server, state, model, talk)
+  let out = ""
+  let c = server.clients[0]
+  while state.ticket > 0
+    serve.step(server, state, model, talk)
+    # What the network would do.
+    out += c.output + join(c.pending, "")
+    c.output = ""
+    c.pending = []
+    c.buffered = 0
+    infernoir.batch_ready(c)
+  return out + c.output
+
+fn test_answer()
+  let model = try neural.open_model("tests/q8_0.gguf")
+  let hi = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0"
+  let out = answered("{" + hi + ",\"max_tokens\":4}", model, 0)
+  expect(starts_with(out, "HTTP/1.1 200 OK"))
+  let j = try json.read_json(slice(out, find(out, "\r\n\r\n") + 4, length(out)))
+  let choice = json.all_in(j, json.inside_of(j, 0, "choices"))[0]
+  expect(json.text_of(j, json.inside_of(j, choice, "finish_reason")) == "length")
+  let usage = json.inside_of(j, 0, "usage")
+  expect(json.text_of(j, json.inside_of(j, usage, "completion_tokens")) == "4")
+  let stream = answered("{" + hi + ",\"max_tokens\":4,\"stream\":true,\"stream_options\":{\"include_usage\":true}}", model, 0)
+  expect(contains(stream, "Content-Type: text/event-stream"))
+  expect(contains(stream, "\"role\":\"assistant\"") and contains(stream, "\"finish_reason\":\"length\""))
+  expect(contains(stream, "\"choices\":[],\"usage\":{") and contains(stream, "data: [DONE]\n\n"))
+  expect(ends_with(stream, "0\r\n\r\n"))
+
+fn test_too_long()
+  let model = try neural.open_model("tests/q8_0.gguf")
+  for words in ["hi hi hi hi hi hi hi hi", join(filled(5000, "x"), "")]
+    let out = answered("{\"messages\":[{\"role\":\"user\",\"content\":\"" + words + "\"}]}", model, 16)
+    expect(starts_with(out, "HTTP/1.1 400 ") and contains(out, "context_length_exceeded"))
+
+fn test_routes()
+  let server = infernoir.Server()
+  try serve.add_routes(server)
+  push(server.clients, asking(serve.health_route, "", "127.0.0.1:8080", ""))
+  push(server.clients, asking(serve.models_route, "", "evil.example.com", ""))
+  push(server.clients, asking(serve.chat_route, "{}", "localhost", "https://evil.example.com"))
+  push(server.clients, asking(serve.chat_route, "{", "localhost", ""))
+  serve.answer_requests(server, serve.State(name="tiny"))
+  expect(body_of(server.clients[0]) == "{\"status\":\"ok\"}")
+  expect(starts_with(server.clients[1].output, "HTTP/1.1 403 Forbidden"))
+  expect(starts_with(server.clients[2].output, "HTTP/1.1 403 "))
+  expect(starts_with(server.clients[3].output, "HTTP/1.1 400 "))
+
+fn test_client_left()
+  let server = infernoir.Server()
+  let state = serve.State(name="tiny", ticket=10)
+  let model = try neural.open_model("tests/q8_0.gguf")
+  expect(serve.step(server, state, model, neural.new_talk(model, 0)) == 0)
+  expect(state.ticket == 0)
+
+# A model that thinks gives back control after each token, and what it thinks counts but isn't shown. The same talk answers one request after the other.
+fn test_thinking()
+  let model = try neural.open_model("tests/experts.gguf")
+  let server = infernoir.Server()
+  let state = serve.State(name="tiny")
+  let talk = neural.new_talk(model, 0)
+  let bodies: [text] = []
+  for turn in 0..2
+    server.clients = [asking(serve.chat_route, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0,\"max_tokens\":5,\"reasoning_effort\":\"high\"}", "localhost", "")]
+    serve.answer_requests(server, state)
+    serve.start_job(server, state, model, talk)
+    expect(talk.effort == "high")
+    let steps = 0
+    while state.ticket > 0
+      serve.step(server, state, model, talk)
+      steps += 1
+    expect(steps == talk.said + 1)
+    let body = body_of(server.clients[0])
+    push(bodies, slice(body, find(body, "\"choices\""), length(body)))
+  expect(contains(bodies[0], "\"choices\"") and bodies[0] == bodies[1])

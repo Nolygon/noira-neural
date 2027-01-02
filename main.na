@@ -1,5 +1,6 @@
 # A small program to try models with. It answers a question, or shows what the library sees in a model file.
 use neural
+use serve
 
 fn main()
   let words = args()
@@ -13,6 +14,19 @@ fn main()
     stop(usage(), 2)
   let options = options_in(slice(words, 2, length(words))) else problem
     stop(problem.message, 2)
+  if words[0] == "serve"
+    # The other options would do nothing, and each request says for itself what it wants.
+    for word in slice(words, 2, length(words))
+      if starts_with(word, "--") and not contains(["--port", "--room", "--card"], word)
+        stop(f"`serve` takes only --port, --room and --card, not `{word}`.", 2)
+    if options.what != ""
+      stop("`serve` takes no text.", 2)
+    # The server's sockets are for these two, and a build for others leaves it out.
+    if platform() == "windows" or platform() == "linux"
+      serve.serve_model(words[1], options.port, options.room, options.card)
+    else
+      stop("`serve` works on Windows and Linux for now.", 1)
+    return
   let start = clock()
   let model = neural.open_model(words[1]) else problem
     stop(problem.message, 1)
@@ -30,7 +44,7 @@ fn main()
   else
     stop(f"there is no command `{words[0]}`.\n\n{usage()}", 2)
 
-record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper="" card=false effort="low"
+record Options what="" heat=0.0 seed=1 most=256 room=2048 speed=false guesses=true helper="" card=false effort="low" port=8080
 
 fn usage() -> text
   let out = "usage: noira-neural chat MODEL.gguf \"QUESTION\"       answers. Without a question, it asks for one after the other"
@@ -38,6 +52,7 @@ fn usage() -> text
   out += "\n       noira-neural info MODEL.gguf                  what is in the file"
   out += "\n       noira-neural tokens MODEL.gguf \"TEXT\"         the tokens of a text"
   out += "\n       noira-neural scores MODEL.gguf \"TEXT\"         the ten tokens that fit best after a text"
+  out += "\n       noira-neural serve MODEL.gguf [--port 8080]   answers other programs through OpenAI's API, on this computer only"
   out += "\n\n  --heat 0.7    how wild the choice of words is. 0, as without it, always takes the best"
   out += "\n  --seed 1      another number gives another answer, with --heat"
   out += "\n  --most 256    how many tokens an answer can have"
@@ -46,6 +61,7 @@ fn usage() -> text
   out += "\n  --helper SMALL.gguf   a smaller model with the same tokens, which guesses what this one will say. The answer stays the same"
   out += "\n  --no-guesses  works out one token at a time, which gives the same answer and usually takes longer"
   out += "\n  --card        lets the graphics card do the work, through Vulkan. Files named Q4_K_M take the least memory there"
+  out += "\n  --port 8080   where `serve` listens"
   out += "\n  --speed       says at the end how long it took"
   return out
 
@@ -74,7 +90,7 @@ fn options_in(words: [text]) -> Options or mistake
       if i == length(words)
         fail "`--effort` needs `low`, `medium` or `high` behind it."
       o.effort = words[i]
-    else if contains(["--heat", "--seed", "--most", "--room"], word)
+    else if contains(["--heat", "--seed", "--most", "--room", "--port"], word)
       i += 1
       if i == length(words)
         fail f"`{word}` needs a number behind it."
@@ -84,6 +100,8 @@ fn options_in(words: [text]) -> Options or mistake
         o.seed = try int(words[i])
       else if word == "--most"
         o.most = try int(words[i])
+      else if word == "--port"
+        o.port = try int(words[i])
       else
         o.room = try int(words[i])
     else if starts_with(word, "--")

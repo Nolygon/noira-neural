@@ -1,0 +1,165 @@
+# Copied from Infernoir v0.0.15, libraries/infernoir/upstream.na.
+use transport
+use request
+
+record Upstream
+  fd=-1
+  writing=false
+  kind=""
+  done=false
+  piece=""
+  pending=""
+  chunked=false
+  remaining=0
+  delimiter=false
+  trailers=false
+  trailer_size=0
+
+fn start_upstream(port: int, path: text, body: text) -> Upstream or mistake
+  if not starts_with(path, "/") or contains(path, "\r") or contains(path, "\n") or contains(path, " ")
+    fail "Invalid upstream path"
+  let fd = connect_local(port)
+  if fd == -1
+    fail "Could not connect to upstream server"
+  let head = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {length(body)}\r\nConnection: close\r\n\r\n"
+  return Upstream(fd=fd, writing=true, pending=head + body)
+
+fn upstream_headers(u: Upstream, head: text) -> bool
+  let lines = split(head, "\r\n")
+  if length(lines) == 0 or not starts_with(lines[0], "HTTP/1.1 200 ")
+    return false
+  let headers: {text: text} = {}
+  for i in 1..length(lines)
+    let line = lines[i]
+    let name = field_name(line)
+    if name == ""
+      return false
+    if contains(["content-type", "content-length", "transfer-encoding", "content-encoding"], name)
+      if contains(headers, name)
+        return false
+      headers[name] = trim(slice(line, length(name) + 1, length(line)))
+  if lower(get(headers, "content-encoding", "identity")) != "identity"
+    return false
+  let kind = get(headers, "content-type", "")
+  let mime = lower(trim(slice(kind, 0, find(kind + ";", ";"))))
+  if mime != "application/octet-stream"
+    if not starts_with(mime, "audio/") or not request_token(slice(mime, 6, length(mime))) or mime == "audio/*"
+      return false
+  if contains(headers, "transfer-encoding")
+    if lower(headers["transfer-encoding"]) != "chunked" or contains(headers, "content-length")
+      return false
+    u.chunked = true
+  else
+    let size = get(headers, "content-length", "")
+    if size == ""
+      return false
+    for i in 0..length(size)
+      if size[i] < 48 or size[i] > 57
+        return false
+    u.remaining = int(size) else
+      return false
+    u.done = u.remaining == 0
+  u.kind = kind
+  return true
+
+# Keep only incomplete framing between reads. One read produces at most one piece.
+fn upstream_data(u: Upstream, received: text) -> bool
+  let data = u.pending + received
+  u.pending = ""
+  let at = 0
+  if u.kind == ""
+    let end = find(data, "\r\n\r\n")
+    if end < 0
+      u.pending = data
+      return length(data) < request_header_limit
+    if end + 4 > request_header_limit or not upstream_headers(u, slice(data, 0, end))
+      return false
+    at = end + 4
+  let parts: [text] = []
+  while at < length(data)
+    if u.done
+      return false
+    if u.remaining > 0
+      let count = min(u.remaining, length(data) - at)
+      push(parts, slice(data, at, at + count))
+      at += count
+      u.remaining -= count
+      if u.remaining == 0
+        u.done = not u.chunked
+        u.delimiter = u.chunked
+      continue
+    let end = at
+    while end < length(data) and data[end] != 13
+      if data[end] == 10
+        return false
+      end += 1
+    if end - at + 2 + u.trailer_size > request_header_limit
+      return false
+    if end + 1 >= length(data)
+      u.pending = slice(data, at, length(data))
+      break
+    if data[end + 1] != 10
+      return false
+    let line = slice(data, at, end)
+    at = end + 2
+    if u.delimiter
+      if line != ""
+        return false
+      u.delimiter = false
+    else if u.trailers
+      u.trailer_size += length(line) + 2
+      if line == ""
+        u.done = true
+      else if contains(["", "content-length", "transfer-encoding", "content-type", "content-encoding"], field_name(line))
+        return false
+    else
+      let i = 0
+      while i < length(line)
+        let digit = find("0123456789abcdef", lower(slice(line, i, i + 1)))
+        if digit < 0
+          break
+        if u.remaining > 576460752303423487
+          return false
+        u.remaining = u.remaining * 16 + digit
+        i += 1
+      if i == 0 or not extensions(line, i)
+        return false
+      u.trailers = u.remaining == 0
+  u.piece = join(parts, "")
+  return true
+
+fn pump(u: Upstream) or mistake
+  if u.done or u.piece != ""
+    return
+  if u.writing
+    let sent = write_client(u.fd, u.pending)
+    if sent < 0
+      fail "Could not send upstream request"
+    u.pending = slice(u.pending, sent, length(u.pending))
+    u.writing = u.pending != ""
+    return
+  let data = try read_client(u.fd)
+  if data != "" and not upstream_data(u, data)
+    fail "Invalid upstream response"
+
+fn test_upstream_fragmentation()
+  let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
+  let raw = from_bytes([0, 255, 13, 10])
+  for response in [head + "Content-Length: 4\r\n\r\n" + raw, head + "Transfer-Encoding: Chunked\r\n\r\n3;a=b\r\n" + slice(raw, 0, 3) + "\r\n1\r\n\n\r\n0\r\nX-End: yes\r\n\r\n"]
+    for i in 0..length(response)
+      let u = Upstream()
+      expect(upstream_data(u, slice(response, 0, i)) and not u.done)
+      let first = u.piece
+      u.piece = ""
+      expect(upstream_data(u, slice(response, i, length(response))))
+      expect(u.done and u.kind == "audio/wav" and first + u.piece == raw)
+
+fn test_upstream_invalid()
+  let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+  let chunks = "Transfer-Encoding: chunked\r\n\r\n"
+  for tail in ["\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 4\r\n" + chunks, chunks + "Z\r\n", chunks + "1\r\nab\r\n", chunks + "8000000000000000\r\n"]
+    expect(not upstream_data(Upstream(), head + tail))
+  expect(not upstream_data(Upstream(), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" + chunks))
+  expect(not upstream_data(Upstream(), "HTTP/1.1 200 OK\r\n" + chunks))
+  expect(not upstream_data(Upstream(), head + "Content-Length: 18446744073709551616\r\n\r\n"))
+  expect(not upstream_data(Upstream(), join(filled(request_header_limit, "x"), "")))

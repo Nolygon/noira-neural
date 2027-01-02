@@ -1,0 +1,429 @@
+# The server of `noira-neural serve`: a part of OpenAI's API on 127.0.0.1. It answers one conversation at a time, a token in each round of the
+# loop, and looks after the other requests in between.
+use infernoir
+use json
+use neural
+
+# The routes. A conversation that waits has its place in the queue as its route, from `first_ticket` on.
+const health_route = 0
+const models_route = 1
+const chat_route = 2
+const first_ticket = 10
+const most_waiting = 16
+# How long a request that waits or is answered stays open without news.
+const patience = 60000000
+
+library "msvcrt.dll"
+  fn w_time(out: int) -> int = "_time64"
+
+library "libc.so.6"
+  fn c_time(out: int) -> int = "time"
+
+# What a request wants. `enough` below 0 leaves the choice to the library.
+record Ask turns:[neural.Turn] heat=1.0 enough=-1.0 effort="low" seed=0 most=1000000000 stream=false usage=false
+
+# `ticket` and what follows are about the conversation that is being answered, and `ticket` 0 is none.
+record State name="" tickets=10 ticket=0 stream=false usage=false created=0 prompt=0 parts:[text]
+
+fn serve_model(path: text, port: int, room: int, card: bool)
+  let server = infernoir.listen(port) else
+    stop_with(f"can't listen on 127.0.0.1:{port}. Another program may use the port; --port chooses another one.")
+  add_routes(server) else problem
+    stop_with(problem.message)
+  let model = neural.open_model(path) else problem
+    stop_with(problem.message)
+  if not model.chats
+    stop_with("this model has no chat, or one that doesn't work yet.")
+  let talk = neural.new_talk(model, room)
+  if card
+    let found = neural.use_card(model, talk) else problem
+      stop_with(problem.message)
+    print(f"works on {found}")
+  let state = State(name=model_name(path))
+  print(f"listening on http://127.0.0.1:{port} with {state.name}, room for {talk.room} tokens")
+  flush()
+  let wait = 1000
+  while true
+    infernoir.next_turn(server, wait)
+    answer_requests(server, state)
+    if state.ticket == 0 and next_ticket(server) > 0
+      start_job(server, state, model, talk)
+    wait = 1000
+    if state.ticket > 0
+      wait = step(server, state, model, talk)
+
+fn stop_with(message: text)
+  print_error(message)
+  exit(1)
+
+fn add_routes(server: infernoir.Server) or mistake
+  try infernoir.add_open_route(server, "GET", "/health", health_route)
+  try infernoir.add_open_route(server, "GET", "/v1/models", models_route)
+  try infernoir.add_open_route(server, "POST", "/v1/chat/completions", chat_route)
+
+# The file's name without folders and `.gguf`.
+fn model_name(path: text) -> text
+  let from = 0
+  for i in 0..length(path)
+    if path[i] == 47 or path[i] == 92
+      from = i + 1
+  let name = slice(path, from, length(path))
+  if ends_with(lower(name), ".gguf")
+    name = slice(name, 0, length(name) - 5)
+  return name
+
+fn unix_time() -> int
+  if platform() == "windows"
+    return w_time(0)
+  if platform() == "linux"
+    return c_time(0)
+  return 0
+
+# Answers what needs no model, and puts new conversations in the queue.
+fn answer_requests(server: infernoir.Server, state: State)
+  let waiting = 0
+  for c in server.clients
+    if c.route >= first_ticket and c.route != state.ticket and not c.closed
+      waiting += 1
+      c.deadline = clock() + patience
+  for c in server.clients
+    if c.closed or not c.ready or c.streaming or c.route < 0 or c.route >= first_ticket
+      continue
+    let req = c.request
+    if not req
+      continue
+    if not local_host(get(req.headers, "host", ""))
+      refuse(c, 403, "the Host header has to be localhost, 127.0.0.1 or [::1].", "")
+    else if web_origin(get(req.headers, "origin", ""))
+      refuse(c, 403, "web pages can't use this server.", "")
+    else if c.route == health_route
+      infernoir.respond(c, 200, "application/json", "{\"status\":\"ok\"}")
+    else if c.route == models_route
+      infernoir.respond(c, 200, "application/json", "{\"object\":\"list\",\"data\":[{\"id\":" + json.json_quoted(state.name) + f",\"object\":\"model\",\"created\":{unix_time()},\"owned_by\":\"noira-neural\"}}]}}")
+    else
+      read_ask(req.body) else problem
+        refuse(c, 400, problem.message, "")
+        continue
+      if waiting >= most_waiting
+        refuse(c, 503, "too many requests are waiting.", "")
+        continue
+      waiting += 1
+      c.route = state.tickets
+      state.tickets += 1
+      c.reserved = true
+      c.deadline = clock() + patience
+
+# The waiting conversation that came first, or 0.
+fn next_ticket(server: infernoir.Server) -> int
+  let first = 0
+  for c in server.clients
+    if c.route >= first_ticket and not c.closed and c.ready and (first == 0 or c.route < first)
+      first = c.route
+  return first
+
+fn start_job(server: infernoir.Server, state: State, m: neural.Model, talk: neural.Talk)
+  let ticket = next_ticket(server)
+  for c in server.clients
+    if c.route != ticket or c.closed
+      continue
+    let req = c.request
+    if not req
+      continue
+    let ask = read_ask(req.body) else problem
+      refuse(c, 400, problem.message, "")
+      return
+    # Cutting a very long word into tokens takes very long, so a text that can't fit is refused before.
+    # shortcut: 16 bytes for each token of room, count tokens as they are cut if real texts ever need more
+    let size = 0
+    for turn in ask.turns
+      size += length(turn.what)
+    if size > talk.room * 16
+      refuse(c, 400, f"the conversation has room for {talk.room} tokens, and this one is longer.", "context_length_exceeded")
+      return
+    # What this conversation and the last one have in common isn't read again, unless something went wrong there.
+    if talk.trouble != ""
+      talk.used = 0
+      talk.told = []
+      talk.trouble = ""
+    talk.effort = ask.effort
+    talk.heat = ask.heat
+    if ask.enough >= 0.0
+      talk.enough = ask.enough
+    else
+      talk.enough = 0.95
+    talk.seed = ask.seed
+    talk.most = ask.most
+    # Without one, `ask` in the library says this too. gpt-oss has a system text of its own.
+    if not m.harmony and ask.turns[0].who != "system"
+      insert(ask.turns, 0, neural.Turn(who="system", what="You are a helpful assistant."))
+    let start = clock()
+    neural.ask_turns(m, talk, ask.turns) else problem
+      let code = ""
+      if contains(problem.message, "room for")
+        code = "context_length_exceeded"
+      let status = 400
+      if talk.trouble != ""
+        status = 500
+      refuse(c, status, problem.message, code)
+      put_off(server, clock() - start)
+      return
+    put_off(server, clock() - start)
+    state.ticket = ticket
+    state.stream = ask.stream
+    state.usage = ask.usage
+    state.created = unix_time()
+    state.prompt = talk.used
+    state.parts = []
+    if ask.stream
+      infernoir.stream(c, "text/event-stream")
+      infernoir.batch_ready(c)
+      infernoir.send_piece(c, event(state, "{\"role\":\"assistant\",\"content\":\"\"}", ""))
+    return
+
+# Works out the next piece of the answer, and gives back how long the next round can wait for the network.
+fn step(server: infernoir.Server, state: State, m: neural.Model, talk: neural.Talk) -> int
+  for c in server.clients
+    if c.route != state.ticket or c.closed
+      continue
+    if not state.stream
+      c.deadline = clock() + patience
+    else if not c.ready
+      # The client reads slower than the model writes.
+      return 50
+    let start = clock()
+    let more = neural.next_token(m, talk)
+    put_off(server, clock() - start)
+    if more
+      if talk.piece == ""
+        return 0
+      if state.stream
+        infernoir.send_piece(c, event(state, "{\"content\":" + json.json_quoted(clean(talk.piece)) + "}", ""))
+      else
+        push(state.parts, copy(talk.piece))
+      return 0
+    finish(c, state, talk)
+    state.ticket = 0
+    return 0
+  # The client left.
+  state.ticket = 0
+  return 0
+
+# The time that the model took doesn't count against those who wait to be read or written.
+fn put_off(server: infernoir.Server, spent: int)
+  for c in server.clients
+    c.deadline += spent
+
+fn finish(c: infernoir.Client, state: State, talk: neural.Talk)
+  let reason = "stop"
+  # A token that waits didn't fit into the room any more.
+  if talk.said >= talk.most or talk.waiting >= 0
+    reason = "length"
+  let usage = f"{{\"prompt_tokens\":{state.prompt},\"completion_tokens\":{talk.said},\"total_tokens\":{state.prompt + talk.said}}}"
+  if state.stream
+    let tail = ""
+    if talk.trouble != ""
+      tail = "data: " + error_body(500, talk.trouble, "") + "\n\n"
+    else
+      tail = event(state, "{}", reason)
+      if state.usage
+        tail += "data: " + head(state, "chat.completion.chunk") + "\"choices\":[],\"usage\":" + usage + "}\n\n"
+    infernoir.send_piece(c, tail + "data: [DONE]\n\n")
+    infernoir.batch_ready(c)
+    infernoir.send_piece(c, "")
+    return
+  if talk.trouble != ""
+    refuse(c, 500, talk.trouble, "")
+    return
+  let content = json.json_quoted(clean(join(state.parts, "")))
+  let body = head(state, "chat.completion") + "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" + content
+  body += f",\"refusal\":null}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{usage}}}"
+  infernoir.respond(c, 200, "application/json", body)
+
+fn head(state: State, object: text) -> text
+  return f"{{\"id\":\"chatcmpl-{state.created}-{state.ticket}\",\"object\":\"{object}\",\"created\":{state.created},\"model\":" + json.json_quoted(state.name) + ","
+
+# One event of a stream. Without a `reason`, more follows.
+fn event(state: State, delta: text, reason: text) -> text
+  let finish = "null"
+  if reason != ""
+    finish = f"\"{reason}\""
+  let out = "data: " + head(state, "chat.completion.chunk") + "\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"logprobs\":null,\"finish_reason\":" + finish + "}]"
+  if state.usage
+    out += ",\"usage\":null"
+  return out + "}\n\n"
+
+fn error_body(status: int, message: text, code: text) -> text
+  let kind = "invalid_request_error"
+  if status >= 500
+    kind = "server_error"
+  let quoted = "null"
+  if code != ""
+    quoted = json.json_quoted(code)
+  return "{\"error\":{\"message\":" + json.json_quoted(clean(message)) + f",\"type\":\"{kind}\",\"param\":null,\"code\":{quoted}}}}}"
+
+fn refuse(c: infernoir.Client, status: int, message: text, code: text)
+  infernoir.respond(c, status, "application/json", error_body(status, message, code))
+
+# Whether the Host header names this computer. Another name could be a web page that points its own name here.
+fn local_host(host: text) -> bool
+  let name = lower(host)
+  let end = find(name, ":")
+  if starts_with(name, "[")
+    end = find(name, "]") + 1
+  if end > 0 and end < length(name)
+    if name[end] != 58
+      return false
+    for i in end + 1..length(name)
+      if name[i] < 48 or name[i] > 57
+        return false
+    name = slice(name, 0, end)
+  return contains(["localhost", "127.0.0.1", "[::1]"], name)
+
+# Browsers say which page a request comes from. Programs don't, or name something that is no website.
+fn web_origin(origin: text) -> bool
+  let from = lower(origin)
+  return from == "null" or contains(from, "http://") or contains(from, "https://")
+
+# Bytes that are no UTF-8, which a model can write, would break the JSON.
+fn clean(what: text) -> text
+  let parts: [text] = []
+  let run = 0
+  let i = 0
+  while i < length(what)
+    if what[i] < 128
+      i += 1
+      continue
+    let end = json.utf8_end(what, i)
+    if end >= 0
+      i = end
+      continue
+    push(parts, slice(what, run, i))
+    push(parts, from_bytes([239, 191, 189]))
+    i += 1
+    run = i
+  push(parts, slice(what, run, length(what)))
+  return join(parts, "")
+
+# The member with this name, where `null` is the same as none.
+fn member(j: json.Json, at: int, name: text) -> int
+  let found = json.inside_of(j, at, name)
+  if json.json_kind(j, found) == "null"
+    return -1
+  return found
+
+# `null`, `""`, `[]` and `{}` ask for nothing.
+fn is_empty(j: json.Json, at: int) -> bool
+  let kind = json.json_kind(j, at)
+  if kind == "text"
+    return json.text_of(j, at) == ""
+  if kind == "list" or kind == "object"
+    return length(json.all_in(j, at)) == 0
+  return kind == "null"
+
+fn whole_of(j: json.Json, at: int, name: text, least: int) -> int or mistake
+  if json.json_kind(j, at) == "number"
+    let n = int(json.text_of(j, at)) else least - 1
+    if n >= least
+      return n
+  fail f"`{name}` has to be a whole number of at least {least}."
+
+fn between(j: json.Json, at: int, name: text, most: number) -> number or mistake
+  let n = json.number_of(j, at, -1.0)
+  if n < 0.0 or n > most
+    fail f"`{name}` has to be a number from 0 to {round(most)}."
+  return n
+
+fn flag(j: json.Json, at: int, name: text) -> bool or mistake
+  if json.json_kind(j, at) != "bool"
+    fail f"`{name}` has to be true or false."
+  return json.text_of(j, at) == "true"
+
+# What a request asks for. Whatever would change the answer and doesn't work here is a mistake, so that nobody gets a wrong one.
+fn read_ask(body: text) -> Ask or mistake
+  let j = json.read_json(body) else problem
+    fail f"the body is no JSON: {problem.message}"
+  if json.json_kind(j, 0) != "object"
+    fail "the body has to be a JSON object."
+  let ask = Ask(seed=clock())
+  let new_most = -1
+  let old_most = -1
+  for at in json.all_in(j, 0)
+    let name = j.names[at]
+    let kind = json.json_kind(j, at)
+    if kind == "null" or contains(["model", "user", "metadata", "store", "service_tier", "safety_identifier", "prompt_cache_key", "prompt_cache_retention", "parallel_tool_calls", "messages"], name)
+      continue
+    if name == "temperature"
+      ask.heat = try between(j, at, name, 2.0)
+    else if name == "top_p"
+      ask.enough = try between(j, at, name, 1.0)
+    else if name == "seed"
+      ask.seed = try whole_of(j, at, name, -9000000000000000000)
+    else if name == "max_completion_tokens"
+      new_most = try whole_of(j, at, name, 1)
+    else if name == "max_tokens"
+      old_most = try whole_of(j, at, name, 1)
+    else if name == "reasoning_effort"
+      ask.effort = json.text_of(j, at)
+      if not contains(["low", "medium", "high"], ask.effort)
+        fail "`reasoning_effort` has to be low, medium or high."
+    else if name == "stream"
+      ask.stream = try flag(j, at, name)
+    else if name == "stream_options" and kind == "object"
+      let usage = member(j, at, "include_usage")
+      if usage >= 0
+        ask.usage = try flag(j, usage, "include_usage")
+    else if not asks_nothing(j, at, name)
+      fail f"`{name}` with this value isn't supported yet."
+  if new_most > 0
+    ask.most = new_most
+  else if old_most > 0
+    ask.most = old_most
+  let messages = member(j, 0, "messages")
+  if json.json_kind(j, messages) != "list" or is_empty(j, messages)
+    fail "`messages` has to be a list with at least one message."
+  for at in json.all_in(j, messages)
+    push(ask.turns, try turn_of(j, at))
+  return ask
+
+# Parameters that are fine as long as they have the value which changes nothing.
+fn asks_nothing(j: json.Json, at: int, name: text) -> bool
+  if contains(["stop", "tools", "functions", "logit_bias"], name)
+    return is_empty(j, at)
+  if name == "n"
+    return json.text_of(j, at) == "1"
+  if name == "frequency_penalty" or name == "presence_penalty"
+    return json.number_of(j, at, 1.0) == 0.0
+  if name == "logprobs"
+    return json.text_of(j, at) == "false"
+  if name == "tool_choice" or name == "function_call"
+    return json.text_of(j, at) == "none" or json.text_of(j, at) == "auto"
+  if name == "response_format"
+    return json.text_of(j, member(j, at, "type")) == "text"
+  if name == "modalities"
+    let all = json.all_in(j, at)
+    return length(all) == 1 and json.text_of(j, all[0]) == "text"
+  return false
+
+fn turn_of(j: json.Json, at: int) -> neural.Turn or mistake
+  if json.json_kind(j, at) != "object"
+    fail "each message has to be an object."
+  let who = json.text_of(j, member(j, at, "role"))
+  if who == "developer"
+    who = "system"
+  if not contains(["system", "user", "assistant"], who)
+    fail "the role of a message has to be system, developer, user or assistant."
+  for field in json.all_in(j, at)
+    if not contains(["role", "content"], j.names[field]) and not is_empty(j, field)
+      fail f"`{j.names[field]}` in a message isn't supported yet."
+  let content = member(j, at, "content")
+  if json.json_kind(j, content) == "text"
+    return neural.Turn(who=who, what=json.text_of(j, content))
+  if json.json_kind(j, content) != "list" or is_empty(j, content)
+    fail "the content of a message has to be a text or a list of text parts."
+  let parts: [text] = []
+  for part in json.all_in(j, content)
+    let words = member(j, part, "text")
+    if json.text_of(j, member(j, part, "type")) != "text" or json.json_kind(j, words) != "text"
+      fail "only text parts work in the content of a message, no images, audio or files."
+    push(parts, json.text_of(j, words))
+  return neural.Turn(who=who, what=join(parts, "\n"))

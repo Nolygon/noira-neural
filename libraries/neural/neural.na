@@ -16,7 +16,7 @@ use curves
 use guess
 use card
 
-const version = "0.0.30"
+const version = "0.0.31"
 
 # How the text for a model is cut into words.
 enum Cut qwen2 llama3 smollm gpt4o
@@ -286,27 +286,34 @@ fn add_start(m: Model, all: [int])
 
 # Works out the next piece of the answer. `false` when the answer is finished or there is no more room.
 fn next_piece(m: Model, t: Talk) -> bool
+  let more = next_token(m, t)
+  while more and t.piece == ""
+    more = next_token(m, t)
+  return more
+
+# The same for one token only, for a program that has other things to do while the model thinks. `piece` stays empty when the token isn't for the reader or
+# ends in the middle of a character.
+fn next_token(m: Model, t: Talk) -> bool
   t.piece = ""
-  while t.piece == ""
-    if t.waiting >= 0 and t.used < t.room
-      go_on(m, t, t.waiting)
-      t.waiting = -1
-      if t.trouble != ""
-        return rest_of(t)
-    if t.waiting >= 0 or t.said >= t.most or t.used == 0
+  if t.waiting >= 0 and t.used < t.room
+    go_on(m, t, t.waiting)
+    t.waiting = -1
+    if t.trouble != ""
       return rest_of(t)
-    let token = pick(t)
-    if is_end(m, token)
-      return rest_of(t)
-    t.waiting = token
-    t.said += 1
-    if not is_for_reader(m, t, token)
-      continue
-    # Only whole characters go out, and the rest waits for the next token.
-    let all = t.held + decode(m, token)
-    let whole = whole_letters(all)
-    t.piece = slice(all, 0, whole)
-    t.held = slice(all, whole, length(all))
+  if t.waiting >= 0 or t.said >= t.most or t.used == 0
+    return rest_of(t)
+  let token = pick(t)
+  if is_end(m, token)
+    return rest_of(t)
+  t.waiting = token
+  t.said += 1
+  if not is_for_reader(m, t, token)
+    return true
+  # Only whole characters go out, and the rest waits for the next token.
+  let all = t.held + decode(m, token)
+  let whole = whole_letters(all)
+  t.piece = slice(all, 0, whole)
+  t.held = slice(all, whole, length(all))
   return true
 
 # Who speaks, and what they say. Without a sign between them, there is a new line.

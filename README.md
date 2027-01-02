@@ -21,6 +21,24 @@ Thủ đô của Việt Nam là Hà Nội.
 
 Without a question, it asks for one after the other and remembers the conversation. `build/noira-neural --help` lists the rest.
 
+## Serve it to other programs
+
+```sh
+build/noira-neural serve qwen2.5-0.5b-instruct-q8_0.gguf --port 8080
+```
+
+Programs that speak OpenAI's API can then use `http://127.0.0.1:8080/v1`, on this computer only:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"What is the capital of France?"}]}'
+```
+
+It has `GET /health`, `GET /v1/models` and `POST /v1/chat/completions` with `messages` (texts), `temperature`, `top_p`, `seed`, `max_tokens`, `max_completion_tokens`, `reasoning_effort` (low, medium or high, for gpt-oss), `stream` and `stream_options.include_usage`. Tools, images, `stop`, `response_format` other than text and the like get a 400 that says so. `--room` and `--card` work as above.
+
+- It answers one conversation at a time, and up to 16 more wait. While it reads a long conversation, nothing else is answered, not even `/health`.
+- Web pages can't use it, not even those from this computer: a request with an `http` or `https` origin, or with a `Host` other than `localhost`, `127.0.0.1` or `[::1]`, gets a 403. There is no key, so other programs and users of this computer can use it.
+- It works on Windows and Linux. The HTTP server in `libraries/infernoir` and the JSON reader in `libraries/json` are copies from Infernoir v0.0.15. The copy of the server was changed to listen on 127.0.0.1 only, and to know the name of status 403.
+
 ## Use it in a program
 
 Put `libraries/neural` and `libraries/lem` next to your program, in its folder `libraries`:

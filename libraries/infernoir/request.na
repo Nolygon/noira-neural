@@ -1,0 +1,230 @@
+# Copied from Infernoir v0.0.15, libraries/infernoir/request.na.
+const request_header_limit = 16384
+const request_body_limit = 1048576
+
+# Status 0 needs more bytes, 200 consumes one request, and errors close the connection.
+record Request
+  method=""
+  path=""
+  query=""
+  body=""
+  headers:{text: text}
+  status=0
+  consumed=0
+  close=false
+
+fn request_token(word: text) -> bool
+  for i in 0..length(word)
+    let letter = word[i]
+    if letter >= 48 and letter <= 57 or letter >= 65 and letter <= 90 or letter >= 97 and letter <= 122
+      continue
+    if not contains("!#$%&'*+-.^_`|~", slice(word, i, i + 1))
+      return false
+  return word != ""
+
+fn field_name(line: text) -> text
+  let colon = find(line, ":")
+  if colon < 1 or not request_token(slice(line, 0, colon))
+    return ""
+  for j in colon + 1..length(line)
+    if line[j] < 32 and line[j] != 9 or line[j] == 127
+      return ""
+  return lower(slice(line, 0, colon))
+
+fn spaces(line: text, start: int) -> int
+  let i = start
+  while i < length(line) and (line[i] == 32 or line[i] == 9)
+    i += 1
+  return i
+
+fn token_end(line: text, start: int) -> int
+  let i = start
+  while i < length(line) and request_token(slice(line, i, i + 1))
+    i += 1
+  return i
+
+# Extensions are ignored only after checking their token or quoted-string syntax.
+fn extensions(line: text, start: int) -> bool
+  let i = start
+  while i < length(line)
+    i = spaces(line, i)
+    if i == length(line) or line[i] != 59
+      return false
+    let name = spaces(line, i + 1)
+    i = token_end(line, name)
+    if i == name
+      return false
+    let equals = spaces(line, i)
+    if equals == length(line) or line[equals] != 61
+      continue
+    i = spaces(line, equals + 1)
+    if i == length(line)
+      return false
+    if line[i] != 34
+      let end = token_end(line, i)
+      if end == i
+        return false
+      i = end
+      continue
+    i += 1
+    while i < length(line) and line[i] != 34
+      if line[i] == 92
+        i += 1
+      if i == length(line) or line[i] == 127 or line[i] < 32 and line[i] != 9
+        return false
+      i += 1
+    if i == length(line)
+      return false
+    i += 1
+  return true
+
+# Offsets refer to the current request until its final trailer line is consumed.
+record Chunks at=0 size=0 total=0 metadata=0 trailers=false parts:[text]
+
+fn decode_chunks(data: text, chunks: Chunks) -> int
+  while true
+    if chunks.size > 0
+      let end = chunks.at + chunks.size
+      if length(data) > end and data[end] != 13
+        return 400
+      if length(data) < end + 2
+        return 0
+      if data[end + 1] != 10
+        return 400
+      push(chunks.parts, slice(data, chunks.at, end))
+      chunks.at = end + 2
+      chunks.size = 0
+      chunks.metadata += 2
+    let i = chunks.at
+    while i < length(data) and data[i] != 13
+      if data[i] == 10
+        return 400
+      i += 1
+    let cost = i - chunks.at + 2
+    if chunks.metadata + cost > request_header_limit
+      return 413
+    if i + 1 >= length(data)
+      return 0
+    if data[i + 1] != 10
+      return 400
+    let line = slice(data, chunks.at, i)
+    chunks.at = i + 2
+    chunks.metadata += cost
+    if chunks.trailers
+      if line == ""
+        return 200
+      let name = field_name(line)
+      if contains(["", "host", "content-length", "transfer-encoding", "authorization", "connection", "trailer", "expect", "upgrade", "content-type", "content-encoding"], name)
+        return 400
+      continue
+    let n = 0
+    while n < length(line)
+      let digit = find("0123456789abcdef", lower(slice(line, n, n + 1)))
+      if digit < 0
+        break
+      chunks.size = chunks.size * 16 + digit
+      if chunks.size + chunks.total > request_body_limit
+        return 413
+      n += 1
+    if n == 0 or not extensions(line, n)
+      return 400
+    chunks.total += chunks.size
+    chunks.trailers = chunks.size == 0
+
+fn parse_request(data: text) -> Request
+  return read_request(data, Chunks())
+
+fn read_request(data: text, chunks: Chunks) -> Request
+  let end = find(slice(data, 0, min(length(data), request_header_limit)), "\r\n\r\n")
+  if end < 0
+    for i in 0..min(length(data), request_header_limit)
+      if data[i] == 10 and (i == 0 or data[i - 1] != 13) or data[i] == 13 and i + 1 < length(data) and data[i + 1] != 10
+        return Request(status=400, close=true)
+    if length(data) >= request_header_limit
+      return Request(status=431, close=true)
+    return Request()
+
+  let bad = Request(status=400, close=true)
+  if end == 0
+    return bad
+  let lines = split(slice(data, 0, end), "\r\n")
+  let words = split(lines[0], " ")
+  if length(words) != 3 or join(words, " ") != lines[0] or not request_token(words[0]) or words[2] != "HTTP/1.1"
+    return bad
+  let target = words[1]
+  if not starts_with(target, "/") and not (words[0] == "OPTIONS" and target == "*")
+    return bad
+  for i in 0..length(target)
+    if target[i] <= 32 or target[i] >= 127 or target[i] == 35
+      return bad
+
+  let headers: {text: text} = {}
+  for i in 1..length(lines)
+    let line = lines[i]
+    let name = field_name(line)
+    if name == ""
+      return bad
+    let value = trim(slice(line, length(name) + 1, length(line)))
+    if contains(headers, name)
+      if contains(["host", "content-length", "transfer-encoding", "authorization"], name)
+        return bad
+      value = headers[name] + ", " + value
+    headers[name] = value
+
+  let host = get(headers, "host", "")
+  if host == "" or contains(host, ",") or contains(host, " ") or contains(host, "\t")
+    return bad
+  let has_length = contains(headers, "content-length")
+  let chunked = contains(headers, "transfer-encoding")
+  if chunked
+    let coding = lower(headers["transfer-encoding"])
+    if has_length or coding == "" or starts_with(coding, ",") or ends_with(coding, ",") or contains(coding, ",,")
+      return bad
+    let codings = split(coding, ",")
+    for i, item in codings
+      let token = trim(item)
+      if not request_token(token) or (token == "chunked") != (i == length(codings) - 1)
+        return bad
+    if length(codings) > 1
+      return Request(status=501, close=true)
+  let size = 0
+  if has_length
+    let amount = headers["content-length"]
+    if amount == ""
+      return bad
+    for i in 0..length(amount)
+      let digit = amount[i] - 48
+      if digit < 0 or digit > 9
+        return bad
+      if size <= request_body_limit
+        size = size * 10 + digit
+    if size > request_body_limit
+      return Request(status=413, close=true)
+
+  if get(headers, "expect", "") != ""
+    return Request(status=417, close=true)
+  let consumed = end + 4 + size
+  if length(data) < consumed
+    return Request()
+  let body = ""
+  if chunked
+    if chunks.at == 0
+      chunks.at = end + 4
+    let status = decode_chunks(data, chunks)
+    if status != 200
+      return Request(status=status, close=status != 0)
+    consumed = chunks.at
+    body = join(chunks.parts, "")
+  else
+    body = slice(data, end + 4, consumed)
+  let close = false
+  for option in split(lower(get(headers, "connection", "")), ",")
+    if trim(option) == "close"
+      close = true
+  let question = find(target, "?")
+  let path = target
+  let query = ""
+  if question >= 0
+    path = slice(target, 0, question)
+    query = slice(target, question + 1, length(target))
+  return Request(method=words[0], path=path, query=query, body=body, headers=headers, status=200, consumed=consumed, close=close)

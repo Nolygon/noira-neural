@@ -3,6 +3,7 @@
 ```sh
 noira test tests.na                       # whole models, against llama.cpp
 noira test tests_card.na                  # the graphics card, which needs Vulkan
+noira test tests_serve.na                 # the server
 noira test libraries/neural/formats.na    # weights
 noira test libraries/neural/curves.na     # powers and logarithms
 noira build main.na --out build/noira-neural

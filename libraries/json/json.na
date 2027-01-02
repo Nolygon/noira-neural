@@ -1,0 +1,338 @@
+# Copied from Infernoir v0.0.15, libraries/json/json.na.
+# A flat JSON tree adapted from Noice. Index 0 is the root and -1 is absent.
+record Json
+  kinds:[int]
+  values:[text]
+  names:[text]
+  firsts:[int]
+  nexts:[int]
+
+const json_depth_limit = 200
+const hex_digits = "0123456789abcdef"
+
+fn read_json(source: text) -> Json or mistake
+  let data = Json()
+  let end = try add_value(data, source, after_space(source, 0), "", 0)
+  if after_space(source, end) < length(source)
+    fail f"extra JSON data at byte {end}"
+  return data
+
+fn after_space(s: text, from: int) -> int
+  let i = from
+  while i < length(s) and (s[i] == 32 or s[i] == 9 or s[i] == 10 or s[i] == 13)
+    i += 1
+  return i
+
+fn add_value(out: Json, s: text, from: int, name: text, deep: int) -> int or mistake
+  if deep > json_depth_limit
+    fail "JSON nesting limit exceeded"
+  if from >= length(s)
+    fail f"expected a JSON value at byte {from}"
+  let at = length(out.kinds)
+  let c = s[from]
+  push(out.kinds, c)
+  push(out.values, "")
+  push(out.names, copy(name))
+  push(out.firsts, -1)
+  push(out.nexts, -1)
+  if c == 34
+    let part = try read_string(s, from)
+    out.values[at] = part.value
+    return part.end
+  if c == 123 or c == 91
+    return try add_inside(out, s, from, at, deep)
+  let end = from
+  while end < length(s) and s[end] > 32 and s[end] != 44 and s[end] != 93 and s[end] != 125
+    end += 1
+  let value = slice(s, from, end)
+  if not is_literal(value)
+    fail f"invalid JSON value at byte {from}"
+  out.kinds[at] = 48
+  out.values[at] = value
+  return end
+
+fn after_digits(s: text, from: int) -> int
+  let i = from
+  while i < length(s) and s[i] >= 48 and s[i] <= 57
+    i += 1
+  return i
+
+fn is_literal(s: text) -> bool
+  if s == "true" or s == "false" or s == "null"
+    return true
+  if length(s) == 0
+    return false
+  let start = 0
+  if s[0] == 45
+    start = 1
+  if start == length(s)
+    return false
+  let i = start + 1
+  if s[start] != 48
+    i = after_digits(s, start)
+    if i == start
+      return false
+  if i < length(s) and s[i] == 46
+    let fraction = i + 1
+    i = after_digits(s, fraction)
+    if i == fraction
+      return false
+  if i < length(s) and (s[i] == 69 or s[i] == 101)
+    i += 1
+    if i < length(s) and (s[i] == 43 or s[i] == 45)
+      i += 1
+    let exponent = i
+    i = after_digits(s, exponent)
+    if i == exponent
+      return false
+  return i == length(s)
+
+fn add_inside(out: Json, s: text, from: int, at: int, deep: int) -> int or mistake
+  let i = after_space(s, from + 1)
+  let close = s[from] + 2
+  if i < length(s) and s[i] == close
+    return i + 1
+  let names: {text: bool} = {}
+  let last = -1
+  while i < length(s)
+    let name = ""
+    if close == 125
+      if s[i] != 34
+        fail f"expected an object name at byte {i}"
+      let part = try read_string(s, i)
+      name = part.value
+      if contains(names, name)
+        fail f"duplicate object name at byte {i}"
+      names[name] = true
+      i = after_space(s, part.end)
+      if i >= length(s) or s[i] != 58
+        fail f"expected a colon at byte {i}"
+      i = after_space(s, i + 1)
+    let child = length(out.kinds)
+    i = after_space(s, try add_value(out, s, i, name, deep + 1))
+    if last < 0
+      out.firsts[at] = child
+    else
+      out.nexts[last] = child
+    last = child
+    if i < length(s) and s[i] == close
+      return i + 1
+    if i >= length(s) or s[i] != 44
+      fail f"expected a comma or closing delimiter at byte {i}"
+    i = after_space(s, i + 1)
+  fail f"unclosed JSON container at byte {from}"
+
+# The end of one UTF-8 scalar, or -1 for a malformed byte sequence.
+fn utf8_end(s: text, start: int) -> int
+  let first = s[start]
+  let count = 2
+  if first < 194 or first > 244
+    return -1
+  if first >= 240
+    count = 4
+  else if first >= 224
+    count = 3
+  let end = start + count
+  if end > length(s)
+    return -1
+  let second = s[start + 1]
+  if first == 224 and second < 160 or first == 237 and second > 159 or first == 240 and second < 144 or first == 244 and second > 143
+    return -1
+  for i in start + 1..end
+    if s[i] < 128 or s[i] > 191
+      return -1
+  return end
+
+fn hex_at(s: text, at: int) -> int or mistake
+  if at + 4 > length(s)
+    fail f"short Unicode escape at byte {at}"
+  let n = 0
+  for i in at..at + 4
+    let digit = find(hex_digits, lower(slice(s, i, i + 1)))
+    if digit < 0
+      fail f"invalid Unicode escape at byte {i}"
+    n = n * 16 + digit
+  return n
+
+fn utf8_scalar(n: int) -> text
+  if n < 128
+    return from_bytes([n])
+  if n < 2048
+    return from_bytes([192 + n // 64, 128 + n % 64])
+  if n < 65536
+    return from_bytes([224 + n // 4096, 128 + n // 64 % 64, 128 + n % 64])
+  return from_bytes([240 + n // 262144, 128 + n // 4096 % 64, 128 + n // 64 % 64, 128 + n % 64])
+
+record StringPart value="" end=0
+
+fn read_string(s: text, from: int) -> StringPart or mistake
+  let parts: [text] = []
+  let i = from + 1
+  let run = i
+  while i < length(s)
+    let c = s[i]
+    if c == 34
+      push(parts, slice(s, run, i))
+      return StringPart(value=join(parts, ""), end=i + 1)
+    if c < 32
+      fail f"unescaped control byte at byte {i}"
+    if c >= 128
+      let end = utf8_end(s, i)
+      if end < 0
+        fail f"invalid UTF-8 at byte {i}"
+      i = end
+      continue
+    if c != 92
+      i += 1
+      continue
+    push(parts, slice(s, run, i))
+    i += 1
+    if i == length(s)
+      fail f"incomplete JSON escape at byte {i}"
+    let escape = s[i]
+    i += 1
+    if escape == 117
+      let n = try hex_at(s, i)
+      i += 4
+      if n >= 55296 and n < 56320
+        if i + 6 > length(s) or s[i] != 92 or s[i + 1] != 117
+          fail f"unpaired high surrogate at byte {i}"
+        let low = try hex_at(s, i + 2)
+        if low < 56320 or low >= 57344
+          fail f"invalid low surrogate at byte {i}"
+        n = 65536 + (n - 55296) * 1024 + low - 56320
+        i += 6
+      else if n >= 56320 and n < 57344
+        fail f"unpaired low surrogate at byte {i}"
+      push(parts, utf8_scalar(n))
+    else if escape == 34 or escape == 47 or escape == 92
+      push(parts, slice(s, i - 1, i))
+    else
+      let escapes = {98: 8, 102: 12, 110: 10, 114: 13, 116: 9}
+      let decoded = get(escapes, escape, -1)
+      if decoded < 0
+        fail f"invalid JSON escape at byte {i - 1}"
+      push(parts, from_bytes([decoded]))
+    run = i
+  fail f"unclosed JSON string at byte {from}"
+
+# The object member with this name, or -1.
+fn inside_of(j: Json, at: int, name: text) -> int
+  if at < 0 or at >= length(j.kinds) or j.kinds[at] != 123
+    return -1
+  let i = j.firsts[at]
+  while i >= 0
+    if j.names[i] == name
+      return i
+    i = j.nexts[i]
+  return -1
+
+fn all_in(j: Json, at: int) -> [int]
+  let children: [int] = []
+  if at < 0 or at >= length(j.kinds)
+    return children
+  let i = j.firsts[at]
+  while i >= 0
+    push(children, i)
+    i = j.nexts[i]
+  return children
+
+fn text_of(j: Json, at: int) -> text
+  if at < 0 or at >= length(j.values)
+    return ""
+  return j.values[at]
+
+fn number_of(j: Json, at: int, otherwise: number) -> number
+  if json_kind(j, at) != "number"
+    return otherwise
+  let value = number(j.values[at]) else otherwise
+  if value - value != 0.0
+    return otherwise
+  return value
+
+fn json_kind(j: Json, at: int) -> text
+  if at < 0 or at >= length(j.kinds)
+    return ""
+  let kind = j.kinds[at]
+  if kind == 123
+    return "object"
+  if kind == 91
+    return "list"
+  if kind == 34
+    return "text"
+  if j.values[at] == "null"
+    return "null"
+  if j.values[at] == "true" or j.values[at] == "false"
+    return "bool"
+  return "number"
+
+# Quotes UTF-8 text for inclusion in JSON.
+fn json_quoted(what: text) -> text
+  let parts = ["\""]
+  let from = 0
+  for i in 0..length(what)
+    let c = what[i]
+    if c >= 32 and c != 34 and c != 92
+      continue
+    push(parts, slice(what, from, i))
+    from = i + 1
+    if c == 10
+      push(parts, "\\n")
+    else if c == 13
+      push(parts, "\\r")
+    else if c == 9
+      push(parts, "\\t")
+    else if c < 32
+      push(parts, "\\u00" + slice(hex_digits, c // 16, c // 16 + 1) + slice(hex_digits, c % 16, c % 16 + 1))
+    else
+      push(parts, "\\" + slice(what, i, i + 1))
+  push(parts, slice(what, from, length(what)))
+  push(parts, "\"")
+  return join(parts, "")
+
+fn write_json(j: Json) -> text or mistake
+  let count = length(j.kinds)
+  if count == 0 or length(j.values) != count or length(j.names) != count or length(j.firsts) != count or length(j.nexts) != count
+    fail "invalid JSON tree"
+  let out: [text] = []
+  let seen = filled(count, false)
+  try write_node(j, 0, 0, out, seen)
+  return join(out, "")
+
+fn write_node(j: Json, at: int, deep: int, out: [text], seen: [bool]) or mistake
+  if deep > json_depth_limit
+    fail "JSON nesting limit exceeded"
+  if at < 0 or at >= length(j.kinds) or seen[at]
+    fail "invalid JSON tree"
+  seen[at] = true
+  let kind = j.kinds[at]
+  if kind == 34
+    push(out, json_quoted(j.values[at]))
+    return
+  if kind == 48 and is_literal(j.values[at])
+    push(out, copy(j.values[at]))
+    return
+  if kind != 91 and kind != 123
+    fail "invalid JSON value in tree"
+  let open = "["
+  let close = "]"
+  if kind == 123
+    open = "{"
+    close = "}"
+  push(out, open)
+  let names: {text: bool} = {}
+  let i = j.firsts[at]
+  while i != -1
+    if i < 0 or i >= length(j.kinds)
+      fail "invalid JSON child"
+    if i != j.firsts[at]
+      push(out, ",")
+    if kind == 123
+      let name = j.names[i]
+      if contains(names, name)
+        fail "duplicate JSON object name"
+      names[name] = true
+      push(out, json_quoted(name) + ":")
+    try write_node(j, i, deep + 1, out, seen)
+    i = j.nexts[i]
+  push(out, close)

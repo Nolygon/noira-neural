@@ -1,0 +1,401 @@
+# Copied from Infernoir v0.0.15, libraries/infernoir/infernoir.na.
+# Each poll separates two application batch steps.
+use transport
+use request
+use upstream
+
+const stream_limit = 2000000
+const piece_limit = 65536
+const stall_time = 30000000
+
+record Client
+  fd=-1
+  source:Upstream
+  source_index=-1
+  source_deadline=0
+  route=-1
+  request:Request
+  ready=false
+  streaming=false
+  reserved=false
+  queue_limit=stream_limit
+  stall=stall_time
+  pieces=0
+  closed=false
+  input=""
+  chunks:Chunks
+  output=""
+  pending:[text]
+  buffered=0
+  deadline=0
+
+record Route method="" path="" id=-1 protected=true
+record Server listener=-1 clients:[Client] routes:[Route] keys:[text] signal_fd=-1 stopping=0 max_streams=256 queue_limit=stream_limit stall=stall_time
+
+fn configure_streams(server: Server, count: int, capacity: int, seconds: int) or mistake
+  if count < 1 or count > 256 or capacity < piece_limit + 9 or seconds < 1 or seconds > 86400
+    fail "invalid stream limits"
+  server.max_streams = count
+  server.queue_limit = capacity
+  server.stall = seconds * 1000000
+
+fn reserve(c: Client, active: int, limit: int) -> bool
+  if active >= limit
+    respond(c, 503, "text/plain", "Busy\n")
+    return false
+  c.reserved = true
+  return true
+
+fn stream_count(server: Server) -> int
+  let count = 0
+  for c in server.clients
+    if c.reserved and not c.closed
+      count += 1
+  return count
+
+fn enable_shutdown(server: Server) or mistake
+  server.signal_fd = try termination_fd()
+
+fn padded_key(key: text) -> text
+  return key + from_bytes(filled(256 - length(key), 0))
+
+fn set_keys(server: Server, primary: text, secondary: text) or mistake
+  if primary == ""
+    fail "missing primary Bearer key"
+  let keys: [text] = []
+  for key in [primary, secondary]
+    if length(key) > 256
+      fail "Bearer keys must fit in 256 bytes"
+    for i in 0..length(key)
+      if key[i] <= 32 or key[i] >= 127 or key[i] == 44
+        fail "invalid Bearer key"
+    push(keys, padded_key(key))
+  server.keys = keys
+
+fn authorized(keys: [text], value: text) -> bool
+  if length(keys) != 2 or length(value) <= 7 or length(value) > 263 or lower(slice(value, 0, 7)) != "bearer "
+    return false
+  let token = padded_key(slice(value, 7, length(value)))
+  # Compare every byte of both slots before testing either result.
+  let a = 0
+  let b = 0
+  for i in 0..256
+    a = bit_or(a, bit_xor(token[i], keys[0][i]))
+    b = bit_or(b, bit_xor(token[i], keys[1][i]))
+  return a == 0 or b == 0
+
+fn add_open_route(server: Server, method: text, path: text, id: int) or mistake
+  try add_route(server, method, path, id)
+  server.routes[length(server.routes) - 1].protected = false
+
+fn add_route(server: Server, method: text, path: text, id: int) or mistake
+  if not request_token(method) or not starts_with(path, "/") or id < 0
+    fail "invalid route"
+  for route in server.routes
+    if route.path == path and route.method == method
+      fail "duplicate route"
+  push(server.routes, Route(method=method, path=path, id=id))
+
+fn route_call(c: Client, routes: [Route], keys: [text])
+  let req = c.request
+  if not req
+    return
+  let allowed: [text] = []
+  for route in routes
+    if route.path == req.path
+      if route.method == req.method
+        if route.protected and not authorized(keys, get(req.headers, "authorization", ""))
+          respond(c, 401, "text/plain", "Unauthorized\n")
+          return
+        if contains(req.headers, "authorization")
+          remove(req.headers, "authorization")
+        c.route = route.id
+        return
+      push(allowed, route.method)
+  if length(allowed) == 0
+    respond(c, 404, "text/plain", "Not found\n")
+  else
+    method_not_allowed(c, join(allowed, ", "))
+
+fn next_turn(server: Server, wait: int) -> bool
+  poll_for(server, clamp(wait, 0, 1000))
+  for c in server.clients
+    if c.ready and not c.streaming and c.route < 0
+      route_call(c, server.routes, server.keys)
+  return server.stopping == 0 or length(server.clients) > 0
+
+fn listen(port: int) -> Server or mistake
+  if port < 1 or port > 65535
+    fail "expected a port from 1 to 65535"
+  let fd = listen_port(port)
+  if fd < 0
+    fail f"could not listen on port {port}"
+  return Server(listener=fd)
+
+fn response_head(c: Client, status: int, kind: text) -> text
+  let reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout", 413: "Content Too Large", 417: "Expectation Failed", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 501: "Not Implemented", 503: "Service Unavailable"}
+  let title = get(reason, status, "")
+  let head = f"HTTP/1.1 {status} {title}\r\n"
+  if status == 503
+    head += "Retry-After: 1\r\n"
+  if status == 401
+    head += "WWW-Authenticate: Bearer\r\n"
+  if c.request and c.request.close
+    head += "Connection: close\r\n"
+  if not contains(kind, "\r") and not contains(kind, "\n")
+    head += f"Content-Type: {kind}\r\n"
+  return head
+
+fn respond(c: Client, status: int, kind: text, body: text)
+  if not c.ready or c.streaming
+    return
+  c.reserved = false
+  c.output = response_head(c, status, kind) + f"Content-Length: {length(body)}\r\n\r\n"
+  if c.request and c.request.method != "HEAD"
+    c.output += body
+  c.ready = false
+
+fn method_not_allowed(c: Client, allowed: text)
+  if not c.ready or c.streaming or contains(allowed, "\r") or contains(allowed, "\n")
+    return
+  c.output = response_head(c, 405, "text/plain") + f"Allow: {allowed}\r\nContent-Length: 0\r\n\r\n"
+  c.ready = false
+
+fn stream(c: Client, kind: text)
+  if not c.ready or c.streaming
+    return
+  c.output = response_head(c, 200, kind) + "Transfer-Encoding: chunked\r\n\r\n"
+  c.streaming = true
+  c.reserved = true
+  c.buffered = length(c.output)
+  c.deadline = clock() + c.stall
+  c.ready = false
+
+fn send_piece(c: Client, data: text) -> bool
+  if not c.streaming or not c.ready or length(data) > piece_limit
+    return false
+  let digits = "0123456789abcdef"
+  let size = length(data)
+  let hex = ""
+  while size > 0
+    let i = size % 16
+    hex = slice(digits, i, i + 1) + hex
+    size //= 16
+  let frame = "0\r\n\r\n"
+  if data == ""
+    c.streaming = false
+  else
+    frame = hex + "\r\n" + data + "\r\n"
+    c.pieces += 1
+  c.buffered += length(frame)
+  if c.output == ""
+    c.output = frame
+    c.deadline = clock() + c.stall
+  else
+    let last = length(c.pending) - 1
+    if last >= 0 and length(c.pending[last]) + length(frame) <= 4096
+      c.pending[last] += frame
+    else
+      push(c.pending, frame)
+  c.ready = false
+  return true
+
+# Reserve a full frame before the batch produces any bytes for this listener.
+fn batch_ready(c: Client)
+  if c.streaming
+    c.ready = c.buffered + piece_limit + 9 <= c.queue_limit
+
+fn written(c: Client, sent: int, now: int)
+  c.output = slice(c.output, sent, length(c.output))
+  if c.buffered > 0
+    c.buffered -= sent
+  c.deadline = now + c.stall
+  if c.output != ""
+    return
+  if length(c.pending) > 0
+    c.output = c.pending[0]
+    remove(c.pending, 0)
+    return
+  if c.streaming
+    return
+  if c.request and c.request.close
+    c.closed = true
+  else
+    c.reserved = false
+    c.route = -1
+    c.request = none
+    c.pieces = 0
+    c.deadline = now + 10000000
+    if c.input != ""
+      dispatch(c)
+
+fn forward(c: Client, port: int, path: text, body: text)
+  let source = start_upstream(port, path, body) else
+    respond(c, 500, "text/plain", "Upstream unavailable\n")
+    return
+  c.source = source
+  c.source_deadline = clock() + 30000000
+  c.ready = false
+
+fn release_source(c: Client)
+  if c.source
+    close_client(c.source.fd)
+    c.source = none
+
+fn break_off(c: Client)
+  print_error("Upstream stream failed")
+  release_source(c)
+  if c.streaming
+    c.closed = true
+  else
+    c.ready = true
+    respond(c, 500, "text/plain", "Upstream unavailable\n")
+    c.deadline = clock() + c.stall
+
+fn relay(c: Client, active: [bool], now: int)
+  let u = c.source
+  if not u
+    return
+  if c.source_index < 0
+    c.source_deadline = now + 30000000
+    return
+  if now >= c.source_deadline
+    break_off(c)
+    return
+  if not u.done
+    if not active[c.source_index]
+      return
+    pump(u) else
+      break_off(c)
+      return
+    c.source_deadline = now + 30000000
+  if u.piece != ""
+    # Delay 200 until the first bytes arrive so early failures can still answer 500.
+    if not c.streaming
+      c.ready = true
+      stream(c, u.kind)
+      batch_ready(c)
+    if send_piece(c, u.piece)
+      u.piece = ""
+    return
+  if u.done
+    if not c.streaming
+      break_off(c)
+      return
+    if send_piece(c, "")
+      release_source(c)
+
+fn dispatch(c: Client)
+  if not c.chunks
+    c.chunks = Chunks()
+  let req = read_request(c.input, c.chunks)
+  if req.status == 0
+    return
+  c.chunks = none
+  c.input = slice(c.input, req.consumed, length(c.input))
+  let status = req.status
+  c.request = req
+  c.ready = true
+  if status != 200
+    respond(c, status, "text/plain", "Request rejected\n")
+
+fn advance(c: Client, active: bool, now: int)
+  if c.source and c.output == ""
+    return
+  if now >= c.deadline and not (c.streaming and c.output == "")
+    if not c.request and c.input != ""
+      c.request = Request(status=408, close=true)
+      c.ready = true
+      respond(c, 408, "text/plain", "Request timeout\n")
+      c.deadline = now + 1000000
+    else
+      c.closed = true
+    return
+  if not active
+    return
+  if c.output != ""
+    let sent = write_client(c.fd, c.output)
+    if sent < 0
+      c.closed = true
+      return
+    if sent > 0
+      written(c, sent, now)
+    return
+  if not c.streaming and not c.ready
+    let data = read_client(c.fd) else
+      c.closed = true
+      return
+    if data != ""
+      c.input += data
+      dispatch(c)
+
+fn poll_clients(server: Server)
+  poll_for(server, 50)
+
+fn poll_for(server: Server, wait: int)
+  let fds: [int] = []
+  let writing: [bool] = []
+  let i = length(server.clients)
+  while i > 0
+    i -= 1
+    if server.clients[i].closed
+      remove(server.clients, i)
+  let timeout = wait
+  for c in server.clients
+    batch_ready(c)
+    if c.streaming and c.ready and not c.source
+      timeout = 0
+    push(fds, c.fd)
+    push(writing, c.output != "")
+  if server.stopping > 0
+    timeout = min(timeout, 50)
+    if length(fds) == 0
+      return
+  for c in server.clients
+    c.source_index = -1
+    let u = c.source
+    if u and (not c.streaming or c.ready)
+      c.source_index = length(fds)
+      if u.done
+        timeout = 0
+      else
+        push(fds, u.fd)
+        push(writing, u.writing)
+  let signal_index = length(fds)
+  if server.signal_fd >= 0
+    push(fds, server.signal_fd)
+    push(writing, false)
+  let accepting = server.stopping == 0 and length(server.clients) < 256
+  if accepting
+    push(fds, server.listener)
+    push(writing, false)
+  let active = wait_clients(fds, writing, timeout)
+  let now = clock()
+  if server.signal_fd >= 0 and active[signal_index]
+    server.stopping = now + 9500000
+    close_client(server.signal_fd)
+    server.signal_fd = -1
+    close_client(server.listener)
+    accepting = false
+  for index, c in server.clients
+    if server.stopping > 0 and (now >= server.stopping or not c.request)
+      c.closed = true
+    else if c.reserved and peer_left(c.fd)
+      c.closed = true
+    else
+      advance(c, active[index], now)
+      batch_ready(c)
+      if not c.closed and c.source
+        relay(c, active, now)
+    if server.stopping > 0 and c.request
+      c.request.close = true
+    if c.closed
+      c.ready = false
+      release_source(c)
+      close_client(c.fd)
+  if accepting and active[length(fds) - 1]
+    for count in 0..min(16, 256 - length(server.clients))
+      let fd = accept_client(server.listener)
+      if fd < 0
+        break
+      push(server.clients, Client(fd=fd, deadline=now + 10000000, queue_limit=server.queue_limit, stall=server.stall))

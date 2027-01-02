@@ -103,19 +103,25 @@ fn test_nonsense_experts_7()
   try nonsense("experts-mxfp4", 6, 1)
 
 fn test_nonsense_experts_8()
-  try nonsense("experts-mxfp4", 7, 1)
+  try nonsense_of("experts-mxfp4", 7, 1, 0, 13)
+
+fn test_nonsense_experts_8_more()
+  try nonsense_of("experts-mxfp4", 7, 1, 13, 25)
 
 fn test_nonsense_experts_9()
   try nonsense("experts-mxfp4", 8, 1)
 
 # Only some of the nine schemas at a time, because a test may take a minute, and a Mac has one core and no fast math for this.
 fn nonsense(name: text, from: int, count: int) or mistake
+  try nonsense_of(name, from, count, 0, 25)
+
+fn nonsense_of(name: text, from: int, count: int, first_seed: int, end_seed: int) or mistake
   let model = try neural.open_model(f"tests/{name}.gguf")
   let talk = neural.new_talk(model, 0)
   for schema in slice(schemas(), from, from + count)
     let s = try json.read_json(schema)
     let whole = 0
-    for seed in 0..25
+    for seed in first_seed..end_seed
       talk.form = try neural.json_form("answer", "", schema)
       talk.heat = [0.0, 0.3, 1.0, 2.0, 5.0][seed % 5]
       talk.enough = 1.0
@@ -149,7 +155,7 @@ fn nonsense(name: text, from: int, count: int) or mistake
       else
         expect(talk.said >= talk.most or talk.used == talk.room)
     expect(whole > 0)
-    print(f"{name}: {whole} of 25 whole, {slice(schema, 0, min(60, length(schema)))}")
+    print(f"{name}: {whole} of {end_seed - first_seed} whole, {slice(schema, 0, min(60, length(schema)))}")
 
 # The text of a token.
 fn plain(m: neural.Model, token: int) -> text
